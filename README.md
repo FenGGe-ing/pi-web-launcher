@@ -1,5 +1,7 @@
 # PiWeb Launcher
 
+English | [中文](README.zh.md)
+
 Windows x64 launcher for `@agegr/pi-web` and
 `@earendil-works/pi-coding-agent`.
 
