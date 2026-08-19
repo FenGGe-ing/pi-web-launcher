@@ -1,0 +1,10 @@
+/.venv-build/
+/build/
+/dist/
+/.pytest_cache/
+/artifacts/
+/src/*.egg-info/
+**/__pycache__/
+*.pyc
+backend*.log
+/*.exe
