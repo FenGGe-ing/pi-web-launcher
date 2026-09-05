@@ -1,8 +1,8 @@
 """Discovery and safe installation of the launcher runtimes.
 
-The hot path deliberately avoids invoking ``npm list`` (or even ``node``/``git``)
-when a previously verified cache entry is still structurally valid.  Expensive
-version probes are confined to first discovery and post-install verification.
+The hot path avoids ``npm list`` and skips the Node version subprocess when
+previously verified runtime files are unchanged. Changed or legacy cache entries
+are probed again before reuse; Git and Bash are checked separately.
 """
 
 from __future__ import annotations
@@ -732,6 +732,12 @@ class RuntimeManager:
         ):
             return None
         managed = _is_relative_to(executable, self.managed_node_root)
+        fingerprint = self._node_toolchain_fingerprint(executable, npm_cmd, npx_cmd)
+        if fingerprint is None or fingerprint != self._cache_get("node_fingerprint"):
+            info = self._probe_node(executable, managed=managed)
+            if info is not None:
+                self._remember_node(info)
+            return info
         return RuntimeInfo(
             node_exe=executable,
             npm_cmd=npm_cmd,
@@ -1812,6 +1818,27 @@ class RuntimeManager:
         path = Path(value)
         return path.resolve(strict=False) if path.is_file() else None
 
+    @staticmethod
+    def _node_toolchain_fingerprint(*paths: Path | None) -> str | None:
+        """Detect changed runtime files before trusting a cached version.
+
+        This is cache invalidation, not a substitute for signature checks.
+        """
+        records: list[tuple[str, int, int, int]] = []
+        try:
+            for path in paths:
+                if path is None:
+                    return None
+                resolved = path.resolve(strict=True)
+                metadata = resolved.stat()
+                records.append((
+                    str(resolved), metadata.st_size,
+                    metadata.st_mtime_ns, metadata.st_ctime_ns,
+                ))
+        except OSError:
+            return None
+        return json.dumps(records, separators=(",", ":"))
+
     def _remember_node(self, info: RuntimeInfo) -> None:
         self._check_cancelled()
         runtime = self._cache_mapping()
@@ -1822,6 +1849,9 @@ class RuntimeManager:
                 "npx_cmd": str(info.npx_cmd) if info.npx_cmd else None,
                 "npm_prefix": str(info.npm_prefix or self.npm_global_prefix),
                 "node_version": info.node_version,
+                "node_fingerprint": self._node_toolchain_fingerprint(
+                    info.node_exe, info.npm_cmd, info.npx_cmd,
+                ),
             }
         )
         self._save_state()

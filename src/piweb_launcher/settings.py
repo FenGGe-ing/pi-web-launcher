@@ -46,6 +46,8 @@ def valid_host(value: str) -> bool:
 
 
 def valid_port(value: str | int) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return False
     try:
         port = int(value)
     except (TypeError, ValueError):

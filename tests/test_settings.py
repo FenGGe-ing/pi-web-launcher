@@ -24,6 +24,22 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(valid_port(0))
         self.assertFalse(valid_port(65536))
         self.assertFalse(valid_port("bad"))
+        for value in (True, False, 8080.5, float("inf"), None):
+            with self.subTest(value=value):
+                self.assertFalse(valid_port(value))
+
+    def test_invalid_numeric_port_preserves_other_preferences(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.json"
+            for value in ("true", "8080.5", "1e999"):
+                with self.subTest(value=value):
+                    path.write_text(
+                        '{"port":' + value + ',"auto_update":false}',
+                        encoding="utf-8",
+                    )
+                    loaded = SettingsStore(path).load()
+                    self.assertEqual(loaded.port, 30141)
+                    self.assertFalse(loaded.auto_update)
 
     def test_round_trip_and_invalid_fallback(self) -> None:
         with TemporaryDirectory() as folder:

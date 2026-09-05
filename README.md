@@ -41,6 +41,12 @@ warning on first launch.
 .\run_tests.ps1
 ```
 
+To use an existing Python 3.12+ interpreter at a different location:
+
+```powershell
+.\run_tests.ps1 -Python 'C:\path\to\python.exe'
+```
+
 Optional direct-backend integration smoke test:
 
 ```powershell

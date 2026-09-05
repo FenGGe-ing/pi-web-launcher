@@ -204,7 +204,49 @@ class RuntimeManagerTests(unittest.TestCase):
         self.assertEqual(info.node_exe, (node_root / "node.exe").resolve())
         self.assertEqual(info.node_version, "22.19.0")
         self.assertEqual(info.npm_prefix, self.root / "npm")
+        # Legacy cache entries are verified once, then unchanged files can
+        # take the fast path without spawning another version probe.
+        self.assertEqual(len(calls), 1)
+        calls.clear()
+        self.assertEqual(manager.resolve_node(), info)
         self.assertEqual(calls, [])
+
+    def test_changed_cached_node_is_revalidated(self) -> None:
+        node_root = self.root / "node"
+        touch_node_toolchain(node_root)
+        run, calls = node_runner("v24.1.0")
+        state = {}
+        manager = self.manager(
+            state=state,
+            run_command=run,
+            which=lambda _: str(node_root / "node.exe"),
+        )
+        self.assertEqual(manager.resolve_node().node_version, "24.1.0")
+        (node_root / "node.exe").write_bytes(b"replacement-node")
+
+        updated_run, updated_calls = node_runner("v24.2.0")
+        # Reopen the manager to exercise the persisted cache across launches.
+        reopened = self.manager(state=state, run_command=updated_run, which=lambda _: None)
+        self.assertEqual(reopened.resolve_node().node_version, "24.2.0")
+        self.assertEqual(len(updated_calls), 1)
+
+    def test_broken_cached_node_is_not_reused(self) -> None:
+        node_root = self.root / "node"
+        touch_node_toolchain(node_root)
+        run, _ = node_runner()
+        state = {}
+        manager = self.manager(
+            state=state, run_command=run,
+            which=lambda _: str(node_root / "node.exe"),
+        )
+        self.assertIsNotNone(manager.resolve_node().node_exe)
+        (node_root / "node.exe").write_bytes(b"damaged")
+
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            raise OSError("not a valid executable")
+
+        reopened = self.manager(state=state, run_command=broken, which=lambda _: None)
+        self.assertIsNone(reopened.resolve_node().node_exe)
 
     def test_resolve_node_reuses_compatible_path_install(self) -> None:
         node_root = self.root / "system-node"
@@ -953,14 +995,15 @@ class RuntimeManagerTests(unittest.TestCase):
             npm_prefix=str(self.root / "selected-prefix"),
         )
 
-        def fail_probe(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("cache should avoid process probes")
-
-        manager = self.manager(state=state, run_command=fail_probe)
+        run, calls = node_runner()
+        manager = self.manager(state=state, run_command=run)
 
         info = manager.resolve_node()
 
         self.assertEqual(info.npm_prefix, self.root / "selected-prefix")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(manager.resolve_node(), info)
+        self.assertEqual(len(calls), 1)
 
     def test_authenticode_subject_common_name_is_exact(self) -> None:
         self.assertEqual(

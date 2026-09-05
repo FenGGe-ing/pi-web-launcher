@@ -406,6 +406,8 @@ class BackendManager:
             backup_count=log_backups,
         )
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
+        self._closed = threading.Event()
         self._process: subprocess.Popen[str] | None = None
         self._reader_thread: threading.Thread | None = None
         self._job: _WindowsJob | None = None
@@ -494,6 +496,21 @@ class BackendManager:
         a later :meth:`stop` therefore cannot terminate an unrelated process.
         """
 
+        with self._lifecycle_lock:
+            if self._closed.is_set():
+                return False
+            return self._start(runtime, entry, host, port, env, extra_args=extra_args)
+
+    def _start(
+        self,
+        runtime: RuntimeInfo | Path | str | Mapping[str, Any],
+        entry: Path | str,
+        host: str,
+        port: int,
+        env: Mapping[str, str] | None,
+        *,
+        extra_args: Sequence[str],
+    ) -> bool:
         _validate_target(host, port)
         host = host.strip()
         port = int(port)
@@ -645,18 +662,24 @@ class BackendManager:
         budget = self.readiness_timeout if timeout is None else max(0.0, timeout)
         deadline = self._monotonic() + budget
         while True:
-            if is_tcp_ready(host, port, timeout=self.connect_timeout):
-                return True
+            if self._closed.is_set():
+                return False
             if watched is not None and watched.poll() is not None:
                 return False
+            if is_tcp_ready(host, port, timeout=self.connect_timeout):
+                return not self._closed.is_set()
             remaining = deadline - self._monotonic()
             if remaining <= 0:
                 return False
-            time.sleep(min(self.poll_interval, remaining))
+            self._closed.wait(min(self.poll_interval, remaining))
 
     def stop(self, *, timeout: float = 5.0) -> None:
         """Stop only the process tree owned by this manager."""
 
+        with self._lifecycle_lock:
+            self._stop(timeout=timeout)
+
+    def _stop(self, *, timeout: float) -> None:
         with self._lock:
             process, self._process = self._process, None
             job, self._job = self._job, None
@@ -732,6 +755,10 @@ class BackendManager:
         return self.open_backend_console()
 
     def close(self) -> None:
+        # Publish cancellation before waiting for a concurrent start. That
+        # start owns any late Popen result and cleans it up before releasing
+        # the lifecycle lock; no subsequent start may reopen this manager.
+        self._closed.set()
         self.stop()
 
     def __enter__(self) -> BackendManager:

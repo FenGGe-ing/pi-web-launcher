@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 from piweb_launcher.app import PiWebApplication
 from piweb_launcher.models import (
@@ -452,6 +453,21 @@ class ApplicationTests(unittest.TestCase):
             )
             app._bootstrap()
             self.assertEqual(manager.install_calls, 2)
+
+    def test_shutdown_during_backend_start_does_not_open_browser(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, _ = self._application(Path(directory))
+            app.backend.open_web = Mock()
+
+            def start(*args: Any, **kwargs: Any) -> bool:
+                app._cancel.set()
+                app.backend.started = True
+                return True
+
+            app.backend.start = start
+            app._bootstrap()
+            self.assertFalse(app.backend.started)
+            app.backend.open_web.assert_not_called()
 
     def test_slow_registry_result_is_cached_for_next_start(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

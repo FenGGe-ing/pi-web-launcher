@@ -212,6 +212,19 @@ def test_registry_falls_back_from_official_to_npmmirror() -> None:
     assert 0 < opener.requests[1][1] <= 3.0
 
 
+def test_registry_rejected_redirect_falls_back_to_mirror() -> None:
+    opener = _Opener([
+        ValueError("registry URL is not a trusted HTTPS endpoint"),
+        _Response(
+            b'{"name":"@scope/tool","version":"2.1.0"}',
+            url=f"{REGISTRY_MIRROR_BASE_URL}/%40scope%2Ftool/latest",
+        ),
+    ])
+    result = RegistryClient(opener=opener).fetch_latest(TEST_SPEC.name)
+    assert result.version == "2.1.0"
+    assert len(opener.requests) == 2
+
+
 def test_registry_304_reuses_cached_version() -> None:
     opener = _Opener([_Response(status=304)])
     client = RegistryClient(opener=opener)
@@ -601,6 +614,7 @@ def load_tests(
         test_decisions_cover_update_keep_ahead_offline_and_missing,
         test_registry_uses_encoded_latest_url_and_etag,
         test_registry_falls_back_from_official_to_npmmirror,
+        test_registry_rejected_redirect_falls_back_to_mirror,
         test_registry_304_reuses_cached_version,
         test_registry_rejects_untrusted_final_redirect,
         test_registry_rejects_oversized_response,

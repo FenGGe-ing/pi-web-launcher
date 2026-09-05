@@ -727,6 +727,9 @@ class PiWebApplication:
             environment,
             extra_args=("--no-open",),
         )
+        if self._cancel.is_set():
+            self.backend.stop()
+            return False
         self.window.set_busy(False)
         self.window.set_service_state(started)
         if not started:

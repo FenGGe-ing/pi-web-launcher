@@ -352,7 +352,7 @@ class RegistryClient:
                 package_name,
                 error=f"registry returned HTTP {exc.code}",
             )
-        except (OSError, TimeoutError, urllib.error.URLError) as exc:
+        except (OSError, TimeoutError, urllib.error.URLError, ValueError) as exc:
             return RegistryResult(
                 package_name,
                 error=f"registry request failed: {exc}",

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import io
+import socket
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -180,6 +183,106 @@ class BackendManagerTests(unittest.TestCase):
         )
         self.assertIn("Node.js", manager.last_error or "")
         popen.assert_not_called()
+
+    def test_close_prevents_later_start(self) -> None:
+        popen = mock.Mock(side_effect=OSError("should not spawn"))
+        manager = BackendManager(self.log, popen=popen)
+        manager.close()
+        with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=False):
+            self.assertFalse(manager.start(self.node, self.entry))
+        popen.assert_not_called()
+
+    def test_exited_process_is_not_ready_when_another_listener_appears(self) -> None:
+        process = FakeProcess()
+        process.returncode = 1
+        manager = BackendManager(self.log)
+        with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=True):
+            self.assertFalse(manager.wait_until_ready(process=process))
+
+    def test_stop_allows_restart(self) -> None:
+        manager = BackendManager(self.log)
+        with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=True):
+            self.assertTrue(manager.start(self.node, self.entry))
+            manager.stop()
+            self.assertTrue(manager.start(self.node, self.entry))
+        manager.close()
+
+    def test_real_process_stops_restarts_and_closes(self) -> None:
+        entry = self.root / "test_server.py"
+        entry.write_text(
+            "import socket, sys, time\n"
+            "listener = socket.socket()\n"
+            "listener.bind((sys.argv[2], int(sys.argv[4])))\n"
+            "listener.listen()\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        manager = BackendManager(self.log, readiness_timeout=5)
+        try:
+            self.assertTrue(manager.start(sys.executable, entry, "127.0.0.1", port))
+            process = manager.process
+            self.assertIsNotNone(process)
+            self.assertFalse(manager.existing_service)
+            manager.stop()
+            self.assertIsNotNone(process.poll())
+
+            self.assertTrue(manager.start(sys.executable, entry, "127.0.0.1", port))
+            restarted = manager.process
+            self.assertIsNotNone(restarted)
+            manager.close()
+            self.assertIsNotNone(restarted.poll())
+            self.assertFalse(manager.start(sys.executable, entry, "127.0.0.1", port))
+        finally:
+            manager.close()
+
+    def test_close_during_spawn_cleans_up_the_late_process(self) -> None:
+        process = FakeProcess()
+        spawned = threading.Event()
+        resume = threading.Event()
+        results: list[bool] = []
+        errors: list[Exception] = []
+
+        def popen(*args: object, **kwargs: object) -> FakeProcess:
+            spawned.set()
+            if not resume.wait(2):
+                raise RuntimeError("test did not resume spawn")
+            return process
+
+        manager = BackendManager(self.log, popen=popen, readiness_timeout=0.05)
+
+        def start() -> None:
+            try:
+                results.append(manager.start(self.node, self.entry))
+            except Exception as exc:
+                errors.append(exc)
+
+        with (
+            mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=False),
+            mock.patch("piweb_launcher.backend._WindowsJob", side_effect=OSError),
+            mock.patch("piweb_launcher.backend._terminate_process_tree") as cleanup,
+        ):
+            worker = threading.Thread(target=start)
+            worker.start()
+            closer = threading.Thread(target=manager.close)
+            try:
+                self.assertTrue(spawned.wait(1))
+                closer.start()
+                self.assertTrue(manager._closed.wait(1))
+            finally:
+                resume.set()
+                worker.join(3)
+                if closer.ident is not None:
+                    closer.join(3)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(closer.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(results, [False])
+            self.assertIsNone(manager.process)
+            cleanup.assert_called_once_with(process, 5.0)
 
     def test_stop_of_owned_process_uses_tree_cleanup_fallback(self) -> None:
         process = FakeProcess()
