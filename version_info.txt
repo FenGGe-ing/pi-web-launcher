@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 1, 0, 0),
-    prodvers=(2, 1, 0, 0),
+    filevers=(2, 1, 1, 0),
+    prodvers=(2, 1, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'PiWeb Launcher'),
           StringStruct('FileDescription', 'PiWeb portable launcher and updater'),
-          StringStruct('FileVersion', '2.1.0'),
+          StringStruct('FileVersion', '2.1.1'),
           StringStruct('InternalName', 'PiWeb'),
           StringStruct('LegalCopyright', 'MIT'),
           StringStruct('OriginalFilename', 'PiWeb.exe'),
           StringStruct('ProductName', 'PiWeb Launcher'),
-          StringStruct('ProductVersion', '2.1.0')
+          StringStruct('ProductVersion', '2.1.1')
         ]
       )
     ]),
