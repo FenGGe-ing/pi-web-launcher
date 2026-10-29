@@ -17,6 +17,7 @@ from piweb_launcher.backend import (
     build_backend_console_command,
     build_url,
     rotate_log_files,
+    _RotatingLog,
 )
 from piweb_launcher.models import RuntimeInfo
 
@@ -47,6 +48,21 @@ class FakeProcess:
 
 
 class BackendHelpersTests(unittest.TestCase):
+    def test_reopening_log_keeps_one_handle(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            log = _RotatingLog(Path(directory) / "backend.log", 4096, 1)
+            try:
+                log.open()
+                original = log._stream
+                log.write("first\n")
+                log.open()
+                self.assertIs(log._stream, original)
+                log.write("second\n")
+            finally:
+                log.close()
+            self.assertTrue(original.closed)
+            self.assertEqual(log.path.read_text(), "first\nsecond\n")
+
     def test_build_command_is_a_direct_node_invocation(self) -> None:
         command = build_backend_command(
             r"C:\Node\node.exe",
@@ -295,6 +311,57 @@ class BackendManagerTests(unittest.TestCase):
             manager.stop()
         terminate_tree.assert_called_once_with(process, 5.0)
         self.assertIsNone(manager.process)
+
+    def test_restart_after_exit_releases_old_job_and_log(self) -> None:
+        manager = BackendManager(self.log)
+        old = FakeProcess()
+        old.returncode = 1
+        manager._process = old
+        job = mock.Mock()
+        manager._job = job
+        manager._log.open()
+        old_stream = manager._log._stream
+        try:
+            with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=True):
+                self.assertTrue(manager.start(self.node, self.entry))
+            self.assertTrue(old_stream.closed)
+            job.close.assert_called_once()
+            self.assertIsNone(manager._job)
+        finally:
+            manager.close()
+
+    def test_console_is_reused_across_stop_and_closed_on_exit(self) -> None:
+        console = FakeProcess(pid=9876)
+        manager = BackendManager(self.log)
+        with (
+            mock.patch.object(manager, "_open_backend_console", return_value=console) as spawn,
+            mock.patch("piweb_launcher.backend._terminate_process_tree") as terminate,
+        ):
+            self.assertIs(manager.open_backend_console(), console)
+            manager.stop()
+            self.assertIs(manager.open_backend_console(), console)
+            spawn.assert_called_once()
+            terminate.assert_not_called()
+            manager.close()
+            terminate.assert_called_once_with(console, 5.0)
+            manager.close()
+            terminate.assert_called_once()
+            with self.assertRaises(OSError):
+                manager.open_backend_console()
+
+    def test_closed_console_can_be_reopened(self) -> None:
+        old = FakeProcess(pid=9876)
+        old.returncode = 0
+        new = FakeProcess(pid=9877)
+        manager = BackendManager(self.log)
+        with (
+            mock.patch.object(manager, "_open_backend_console", side_effect=[old, new]) as spawn,
+            mock.patch("piweb_launcher.backend._terminate_process_tree"),
+        ):
+            self.assertIs(manager.open_backend_console(), old)
+            self.assertIs(manager.open_backend_console(), new)
+            self.assertEqual(spawn.call_count, 2)
+            manager.close()
 
     @unittest.skipUnless(__import__("os").name == "nt", "Windows-only behavior")
     def test_open_console_uses_literal_env_path_and_a_new_console(self) -> None:

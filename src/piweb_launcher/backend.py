@@ -220,6 +220,8 @@ class _RotatingLog:
 
     def open(self) -> None:
         with self._lock:
+            if self._stream is not None:
+                return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.path.exists() and self.path.stat().st_size >= self.max_bytes:
                 rotate_log_files(self.path, backup_count=self.backup_count)
@@ -409,6 +411,7 @@ class BackendManager:
         self._lifecycle_lock = threading.RLock()
         self._closed = threading.Event()
         self._process: subprocess.Popen[str] | None = None
+        self._console_process: subprocess.Popen[Any] | None = None
         self._reader_thread: threading.Thread | None = None
         self._job: _WindowsJob | None = None
         self._existing_service = False
@@ -535,7 +538,7 @@ class BackendManager:
             ):
                 return True
 
-        if current is not None and current.poll() is None:
+        if current is not None:
             self.stop()
 
         with self._lock:
@@ -727,6 +730,17 @@ class BackendManager:
         input or termination signals to the backend.
         """
 
+        with self._lifecycle_lock:
+            if self._closed.is_set():
+                raise OSError("PiWeb launcher is closed")
+            console = self._console_process
+            if console is not None and console.poll() is None:
+                return console
+            console = self._open_backend_console()
+            self._console_process = console
+            return console
+
+    def _open_backend_console(self) -> subprocess.Popen[Any]:
         if os.name != "nt":  # pragma: no cover - production is Windows
             raise OSError("后台命令行仅支持 Windows")
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -759,7 +773,20 @@ class BackendManager:
         # start owns any late Popen result and cleans it up before releasing
         # the lifecycle lock; no subsequent start may reopen this manager.
         self._closed.set()
-        self.stop()
+        with self._lifecycle_lock:
+            try:
+                self.stop()
+            finally:
+                console, self._console_process = self._console_process, None
+                if console is not None:
+                    _terminate_process_tree(console, 5.0)
+                    try:
+                        console.wait(timeout=5.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            console.kill()
+                        except OSError:
+                            pass
 
     def __enter__(self) -> BackendManager:
         return self
