@@ -1,16 +1,25 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import ssl
 import sys
 from importlib.metadata import distribution
 from pathlib import Path
 
 root = Path(SPECPATH)
 
+# Some redistributions of CPython load a bundled certificate distrust list
+# next to ssl.py from SSLContext.__new__. PyInstaller only collects the module.
+# Keep that runtime's own TLS checks intact without copying any user CA store.
+ssl_data = []
+distrust_file = "codex-rejected-cas.pem"
+if distrust_file in ssl.SSLContext.__new__.__code__.co_consts:
+    ssl_data.append((str(Path(ssl.__file__).with_name(distrust_file)), "."))
+
 a = Analysis(
     [str(root / "launcher.py")],
     pathex=[str(root / "src")],
     binaries=[],
-    datas=[],
+    datas=ssl_data,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
