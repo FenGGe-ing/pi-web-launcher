@@ -546,6 +546,28 @@ class BackendManagerTests(unittest.TestCase):
             self.assertEqual(spawn.call_count, 2)
             manager.close()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only behavior")
+    def test_console_rejection_falls_back_to_owned_handle_before_wait(self) -> None:
+        console = FakeProcess(pid=9876)
+        manager = BackendManager(self.log)
+        with (
+            mock.patch.object(manager, "_open_backend_console", return_value=console),
+            mock.patch("piweb_launcher.backend.subprocess.run") as taskkill,
+            mock.patch.object(console, "terminate", wraps=console.terminate) as terminate,
+            mock.patch.object(console, "wait", wraps=console.wait) as wait,
+        ):
+            taskkill.return_value.returncode = 1
+            lifecycle = mock.Mock()
+            lifecycle.attach_mock(terminate, "terminate")
+            lifecycle.attach_mock(wait, "wait")
+            manager.open_backend_console()
+            manager.close()
+            manager.close()
+            taskkill.assert_called_once()
+            self.assertEqual(taskkill.call_args.args[0][1:], ["/PID", "9876", "/T", "/F"])
+            self.assertEqual(lifecycle.mock_calls[0], mock.call.terminate())
+            self.assertIsNotNone(console.poll())
+
     @unittest.skipUnless(__import__("os").name == "nt", "Windows-only behavior")
     def test_open_console_uses_literal_env_path_and_a_new_console(self) -> None:
         log = self.root / "logs $(Write-Error injected); &" / "backend log.log"

@@ -985,7 +985,7 @@ def _terminate_process_tree(
     if os.name == "nt":
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            subprocess.run(
+            result = subprocess.run(
                 [
                     os.path.join(
                         os.environ.get("SystemRoot", r"C:\Windows"),
@@ -1005,7 +1005,10 @@ def _terminate_process_tree(
                 timeout=max(1.0, timeout),
                 creationflags=creationflags,
             )
-            return
+            # A nonzero exit (e.g. access denied) need not raise. Fall
+            # through to the owned process handle before waiting for exit.
+            if result.returncode == 0 or process.poll() is not None:
+                return
         except (OSError, subprocess.TimeoutExpired):
             pass
     else:  # pragma: no cover - production is Windows
