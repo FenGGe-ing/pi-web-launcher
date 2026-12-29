@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 from piweb_launcher import __version__
 
@@ -20,6 +22,17 @@ POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 
 
 class VersionTests(unittest.TestCase):
+    def test_offline_bundle_check_catches_missing_ssl_data_and_uses_an_empty_prefix(self) -> None:
+        check = runpy.run_path(str(PROJECT_ROOT / "launcher.py"))["_check_bundle"]
+        with patch("ssl.create_default_context", side_effect=FileNotFoundError):
+            self.assertEqual(check(), 10)
+        with patch("piweb_launcher.packages.PackageManager.inspect_all", side_effect=OSError):
+            self.assertEqual(check(), 11)
+        with patch("socket.create_connection") as connect, patch("subprocess.run") as run:
+            self.assertEqual(check(), 0)
+            connect.assert_not_called()
+            run.assert_not_called()
+
     def test_python_package_and_pe_resources_agree(self) -> None:
         metadata = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text("utf-8"))
         self.assertEqual(metadata["project"]["version"], __version__)
@@ -78,7 +91,7 @@ class ScriptTests(unittest.TestCase):
             self.assertIn("intentional failure", result.stderr)
 
     def test_build_stops_at_each_failed_command_even_with_old_output(self) -> None:
-        for stage in ("venv", "pip", "PyInstaller", "sign"):
+        for stage in ("venv", "pip", "PyInstaller", "bundle", "sign"):
             with self.subTest(stage=stage):
                 result, calls = self.run_build(stage)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -95,7 +108,7 @@ class ScriptTests(unittest.TestCase):
     def test_build_into_separate_directory_does_not_install_or_touch_previous_exe(self) -> None:
         result, calls = self.run_build("", isolated=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual([call.split("|")[0] for call in calls], ["PyInstaller"])
+        self.assertEqual([call.split("|")[0] for call in calls], ["PyInstaller", "bundle"])
         self.assertIn("restored", result.stdout)
 
     def run_build(self, failure: str, *, isolated: bool = False) -> tuple[subprocess.CompletedProcess[str], list[str]]:
@@ -122,6 +135,12 @@ function py {
 }
 Set-Item -Path ('Function:' + $env:TEST_INTERPRETER) -Value {
     $stage = $args[1]
+    if ($args[0] -eq '-I') {
+        $stage = 'bundle'
+        if ($args[3] -notlike '*\tools\check_bundle.py' -or
+            $args[4] -ne (Join-Path $env:TEST_ROOT 'dist\PiWeb.exe') -or
+            $args[5] -ne (Join-Path $env:TEST_ROOT 'build\temp')) { throw 'wrong bundle test' }
+    }
     Add-Content -LiteralPath $env:TEST_CALLS -Value ($stage + '|' + ($args -join '|'))
     $global:LASTEXITCODE = 0
     if ($stage -eq $env:TEST_FAILURE) { $global:LASTEXITCODE = 7 }

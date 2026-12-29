@@ -12,7 +12,8 @@ root = Path(SPECPATH)
 # Keep that runtime's own TLS checks intact without copying any user CA store.
 ssl_data = []
 distrust_file = "codex-rejected-cas.pem"
-if distrust_file in ssl.SSLContext.__new__.__code__.co_consts:
+constructor = getattr(ssl.SSLContext.__new__, "__code__", None)
+if constructor is not None and distrust_file in constructor.co_consts:
     ssl_data.append((str(Path(ssl.__file__).with_name(distrust_file)), "."))
 
 a = Analysis(

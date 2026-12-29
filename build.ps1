@@ -67,14 +67,19 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed (exit code $LASTEXITCODE)."
     }
+    if (-not (Test-Path -LiteralPath $Output -PathType Leaf)) {
+        throw "PyInstaller did not produce $Output"
+    }
+    # Test the extracted EXE itself before signing. Source tests alone cannot
+    # catch data files the interpreter needs but PyInstaller did not collect.
+    & $Python -I -B -S (Join-Path $ProjectRoot 'tools\check_bundle.py') $Output $env:TEMP
+    if ($LASTEXITCODE -ne 0) {
+        throw "Bundled preflight failed (exit code $LASTEXITCODE)."
+    }
 } finally {
     Pop-Location
     $env:TEMP, $env:TMP, $env:PYINSTALLER_CONFIG_DIR = $PreviousTemp, $PreviousTmp, $PreviousCache
     $env:PYTHONPATH, $env:PYTHONDONTWRITEBYTECODE, $env:PYTHONNOUSERSITE = $PreviousPythonPath, $PreviousBytecode, $PreviousUserSite
-}
-
-if (-not (Test-Path -LiteralPath $Output)) {
-    throw "PyInstaller did not produce $Output"
 }
 
 if ($SignTool -and $CertificateThumbprint) {
