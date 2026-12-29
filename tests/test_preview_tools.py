@@ -107,6 +107,20 @@ with Path(__file__).with_name('held').open('w'):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exited before creating a window", result.stderr)
 
+    def test_legacy_custom_target_is_not_overridden_by_ready(self) -> None:
+        # The workbench takes precedence when the new scenario variable is set.
+        result = self.run_tool("""
+import os
+from pathlib import Path
+Path(__file__).with_name('scenario').write_text(
+    os.environ['PIWEB_LAUNCHER_UI_PREVIEW_STATE'] + '/' + os.environ.get('PIWEB_PREVIEW_STATE', '')
+)
+""", r"""
+& (Join-Path $env:TEST_TOOLS 'capture_ui_preview.ps1') @options -State custom
+""")
+        self.assertIn("exited before creating a window", result.stderr)
+        self.assertEqual((self.root / "scenario").read_text(), "custom/")
+
     def test_invalid_size_is_rejected_before_launch(self) -> None:
         result = self.run_tool("raise SystemExit(1)", r"""
 & (Join-Path $env:TEST_TOOLS 'smoke_ui_hover.ps1') @options -Width 960 -Maximized

@@ -68,10 +68,14 @@ function Invoke-PiWebPreview {
             { $_ -in 'ready', 'shared' } { 'success' }
             default { $state }
         }
-        $child.PIWEB_PREVIEW_STATE = switch ($state) {
-            'starting' { 'busy' }
-            { $_ -in 'success', 'custom' } { 'ready' }
-            default { $state }
+        # The controller owns the legacy custom target. Sending 'ready' too
+        # would cause the workbench to skip that scenario entirely.
+        if ($state -ne 'custom') {
+            $child.PIWEB_PREVIEW_STATE = switch ($state) {
+                'starting' { 'busy' }
+                'success' { 'ready' }
+                default { $state }
+            }
         }
         $result = [PiWebProbe]::Run(
             $Executable, $arguments, $scratch, $child, $TimeoutSeconds,
