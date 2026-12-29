@@ -673,9 +673,13 @@ class ModernPiWebWindow(NativeHost):
             return
         revision = self._applied_service_revision
         now = time.monotonic()
-        if name in self._inflight or now - self._last_dispatch.get(name, -1) < .4:
+        # Start and stop share an in-flight lock. Once complete, debounce only
+        # consecutive requests in the same direction, including after retries.
+        direction = arguments[2] if name == "on_toggle_service" else None
+        previous, sent_at = self._last_dispatch.get(name, (None, -1))
+        if name in self._inflight or (direction == previous and now - sent_at < .4):
             return
-        self._last_dispatch[name] = now
+        self._last_dispatch[name] = direction, now
         self._inflight.add(name)
         self._invalidate()
 
