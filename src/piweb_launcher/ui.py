@@ -12,6 +12,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any
 
+from .backend import build_url
 from .models import StatusEvent, StatusLevel
 from .settings import valid_host, valid_port
 
@@ -28,13 +29,14 @@ VERSION_KEYS = ("node_version", "git_version", "pi_version", "web_version")
 _TIMESTAMPED_EVENT = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\] (.*)$")
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 30141
+_SERVICE_CALLBACKS = frozenset({"on_toggle_service", "on_recheck", "on_open_web", "on_check_updates"})
+_SERVICE_FIELDS = frozenset({"active_url", "shared", "uncertain", "can_stop_owned"})
+_SERVICE_BUTTONS = frozenset({"service", "stop_owned", "verify", "web"})
 
 
 def _display_url(host: str, port: int) -> str:
-    display_host = host.strip()
-    if ":" in display_host and not display_host.startswith("["):
-        display_host = f"[{display_host}]"
-    return f"http://{display_host}:{int(port)}/"
+    # Use the same loopback address as the browser for wildcard binds.
+    return build_url(host, port) + "/"
 
 
 def _valid_edit_port(value: str) -> bool:
@@ -47,9 +49,9 @@ class WindowHandlers:
     """Callbacks invoked by user actions.
 
     Long-running service and utility callbacks are dispatched on daemon worker
-    threads.  Lightweight setting callbacks and the exit callback run
-    synchronously so their values are durable before a service starts or the
-    message loop ends.
+    threads. Setting callbacks run synchronously. on_exit signals immediate
+    cancellation before the final settings flush. The controller performs
+    blocking cleanup after the message loop returns.
     """
 
     on_toggle_service: Callable[[str, int, bool], Any] | None = None
@@ -60,12 +62,14 @@ class WindowHandlers:
     on_exit: Callable[[], Any] | None = None
     on_theme_changed: Callable[[str], None] | None = None
     on_check_updates: Callable[[], None] | None = None
+    on_recheck: Callable[[], None] | None = None
 
 
 class ModernPiWebWindow(NativeHost):
     """All controller changes and HWND operations meet on the window thread."""
     _preview = False
     _state = None
+    _posted_service_revision = _applied_service_revision = 0
 
     def __init__(
         self,
@@ -105,6 +109,7 @@ class ModernPiWebWindow(NativeHost):
         self._target_save_timer_active = False
         self._hover: str | None = None
         self._pressed: str | None = None
+        self._return_focus: str | None = None
         self._tracking_mouse = False
 
         self._closing = False
@@ -249,6 +254,12 @@ class ModernPiWebWindow(NativeHost):
                 if empty:
                     self._pending.append((action, ()))
             else:
+                # Invalidate delayed actions as soon as a service snapshot is
+                # posted, even if its window message hasn't been drained yet.
+                if action == "service" or (
+                    action == "workbench" and not _SERVICE_FIELDS.isdisjoint(values[0])
+                ):
+                    self._posted_service_revision += 1
                 self._pending.append((action, values))
             hwnd = self.hwnd
         if threading.get_ident() == self._ui_thread_id:
@@ -260,6 +271,19 @@ class ModernPiWebWindow(NativeHost):
         with self._state_lock:
             batch, self._pending = self._pending, deque()
             output, self._queued_output = self._queued_output, {key: Stream() for key in CHANNELS}
+            revision = self._posted_service_revision
+        if revision != self._applied_service_revision:
+            self._applied_service_revision = revision
+            # Start and stop share a control ID. A held key or a press on an
+            # old service must not activate its replacement on release.
+            if self._pressed in _SERVICE_BUTTONS or self._pressed == "confirm":
+                self._pressed = None
+            if self._focus in _SERVICE_BUTTONS:
+                self._focus = None
+            if self._return_focus in _SERVICE_BUTTONS:
+                self._return_focus = None
+            if self._focus == "confirm":
+                self._focus = "cancel"
         s = self._state
         for action, values in batch:
             if action in CHANNELS:
@@ -282,6 +306,8 @@ class ModernPiWebWindow(NativeHost):
             elif action in ("service", "busy"):
                 if action == "service":
                     self._service_running, self._service_state_known = values[0], True
+                    # Ownership evidence is scoped to one controller snapshot.
+                    s.can_stop_owned = False
                     if not values[0]:
                         s.active_url, s.shared = "", False
                 else:
@@ -301,9 +327,11 @@ class ModernPiWebWindow(NativeHost):
                     s.dark = delta["theme"] == "dark"
                 if "busy" in delta:
                     self._busy = bool(delta["busy"])
-                for key in ("active_url", "shared", "operation", "error", "uncertain"):
+                for key in (*_SERVICE_FIELDS, "operation", "error"):
                     if key in delta:
                         setattr(s, key, delta[key])
+                if not s.uncertain or s.shared:
+                    s.can_stop_owned = False
                 s.versions = tuple(delta.get(k, value) for k, value in zip(VERSION_KEYS, s.versions))
                 s.summary = delta.get("update_summary", s.summary)
             elif action == "done":
@@ -329,9 +357,10 @@ class ModernPiWebWindow(NativeHost):
         s = self._state
         s.status, s.detail, s.level = self._status, self._detail, self._level
         s.running, s.known = self._service_running, self._service_state_known
-        s.busy = self._busy or bool(self._inflight & {"on_toggle_service", "on_check_updates"})
+        s.busy = self._busy or not self._inflight.isdisjoint(_SERVICE_CALLBACKS)
         s.custom, s.auto_update = self._use_custom_target, self._auto_update
         s.can_check = self._preview or bool(self._handler("on_check_updates"))
+        s.can_recheck = self._preview or bool(self._handler("on_recheck"))
         s.invalid_host = s.custom and not valid_host(self._read_text(self._host_edit).strip())
         s.invalid_port = s.custom and not _valid_edit_port(self._read_text(self._port_edit).strip())
         s.validation = ("请输入有效的主机名或 IP 地址，不含协议和路径。" if s.invalid_host else
@@ -487,24 +516,38 @@ class ModernPiWebWindow(NativeHost):
                     s.auto_update = value
                 self._animate(action)
                 self._invalidate_hit(action)
-        elif action in ("service", "verify"):
-            if self._busy or (s and (s.busy or (not s.known and not s.uncertain))):
+        elif action == "verify":
+            # Never encode a query as a start. Neither the saved target nor
+            # a half-edited address identifies the operation being checked.
+            if (not s.uncertain or not s.can_recheck or s.busy or
+                    self._applied_service_revision != self._posted_service_revision):
                 return
-            if s and s.uncertain:
-                # The controller's pending-state guard treats the action as a query only.
-                self._invoke("on_toggle_service", self._target_host, self._target_port, True)
+            self._invoke("on_recheck")
+        elif action in ("service", "stop_owned"):
+            revision = self._applied_service_revision
+            if self._busy or revision != self._posted_service_revision or (s and s.busy):
                 return
-            self._stop_target_save_timer()
-            if self._service_running:
-                self._flush_valid_target()
-                self._invoke("on_toggle_service", self._target_host, self._target_port, False)
+            if action == "stop_owned":
+                if not s.owned_unready:
+                    return
+                should_run = False
             else:
+                if s and (s.uncertain or not s.known):
+                    return
+                should_run = not self._service_running
+            self._stop_target_save_timer()
+            if should_run:
                 target = self._validated_target()
-                if target and self._notify_target_changed(*target, force=True):
-                    host, port, custom = target
-                    self._invoke("on_toggle_service", host if custom else DEFAULT_HOST,
-                                 port if custom else DEFAULT_PORT, True)
-        elif action == "web" and s.running and not s.busy and s.active_url:
+                if not target or not self._notify_target_changed(*target, force=True):
+                    return
+            else:
+                self._flush_valid_target()
+            # Synchronous settings callbacks may themselves drain new events.
+            if revision == self._posted_service_revision:
+                host = self._target_host if self._use_custom_target else DEFAULT_HOST
+                port = self._target_port if self._use_custom_target else DEFAULT_PORT
+                self._invoke("on_toggle_service", host, port, should_run)
+        elif action == "web" and s.running and not s.busy and not s.uncertain and s.active_url:
             self._invoke("on_open_web")
         elif action == "log":
             self._invoke("on_open_log")
@@ -603,6 +646,7 @@ class ModernPiWebWindow(NativeHost):
             return None
         aliases = {
             "on_check_updates": ("on_check_updates",),
+            "on_recheck": ("on_recheck",),
             "on_theme_changed": ("on_theme_changed",),
             "on_toggle_service": ("on_toggle_service", "toggle_service", "toggle"),
             "on_auto_update_changed": (
@@ -635,6 +679,7 @@ class ModernPiWebWindow(NativeHost):
         if self._preview:
             self._toast("预览模式不会执行此操作")
             return
+        revision = self._applied_service_revision
         now = time.monotonic()
         if name in self._inflight or now - self._last_dispatch.get(name, -1) < .4:
             return
@@ -644,6 +689,11 @@ class ModernPiWebWindow(NativeHost):
 
         def invoke():
             try:
+                with self._state_lock:
+                    if self._closing or (name in _SERVICE_CALLBACKS and
+                                         revision != self._posted_service_revision):
+                        return
+                # Do not hold the queue lock across a controller callback.
                 self._call_handler(name, *arguments)
             finally:
                 self._post("done", name)
@@ -669,18 +719,16 @@ class ModernPiWebWindow(NativeHost):
         if self._closing:
             return
         self._closing = True
-        self._stop_target_save_timer()
-        self._flush_valid_target(force=True)
-        callback = self._handler("on_exit")
-        should_call_exit = callback is not None and not self._exit_called
-        if should_call_exit:
+        # The server may become ready and open a browser while saving to a
+        # slow disk. Cancel startup as soon as the user confirms the close.
+        if not self._exit_called:
             self._exit_called = True
-        self._destroy_native_window()
-        if should_call_exit:
-            try:
-                callback()
-            except Exception:
-                pass
+            self._call_handler("on_exit")
+        try:
+            self._stop_target_save_timer()
+            self._flush_valid_target(force=True)
+        finally:
+            self._destroy_native_window()
 
     def _destroy_native_window(self) -> None:
         if self.hwnd:

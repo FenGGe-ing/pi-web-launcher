@@ -280,7 +280,7 @@ class StatusIndicatorTests(unittest.TestCase):
             ("pi.local", 41000, False),
         )
 
-    def test_close_flushes_then_hides_window_before_exit_only_once(self) -> None:
+    def test_close_signals_exit_before_final_flush_and_destroy_only_once(self) -> None:
         order: list[str] = []
         window = ModernPiWebWindow.__new__(ModernPiWebWindow)
         window.hwnd = object()
@@ -309,7 +309,7 @@ class StatusIndicatorTests(unittest.TestCase):
         window._begin_close()
         window._begin_close()
 
-        self.assertEqual(order, ["target", "destroy", "exit"])
+        self.assertEqual(order, ["exit", "target", "destroy"])
         self.assertTrue(window._exit_called)
 
 
