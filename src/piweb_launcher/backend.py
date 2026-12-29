@@ -16,6 +16,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
@@ -411,6 +412,7 @@ class BackendManager:
         self._lifecycle_lock = threading.RLock()
         self._closed = threading.Event()
         self._process: subprocess.Popen[str] | None = None
+        self._process_on_event: Callable[[BackendEvent], None] | None = None
         self._console_process: subprocess.Popen[Any] | None = None
         self._reader_thread: threading.Thread | None = None
         self._job: _WindowsJob | None = None
@@ -514,6 +516,8 @@ class BackendManager:
         *,
         extra_args: Sequence[str],
     ) -> bool:
+        # Controllers may replace both callbacks for a subsequent launch.
+        on_event, on_output = self.on_event, self.on_output
         _validate_target(host, port)
         host = host.strip()
         port = int(port)
@@ -521,11 +525,11 @@ class BackendManager:
             node_exe = _runtime_node(runtime)
             entry_path = Path(entry)
         except (TypeError, ValueError) as exc:
-            return self._fail(f"运行环境信息无效: {exc}")
+            return self._fail(on_event, f"运行环境信息无效: {exc}")
         if not node_exe.is_file():
-            return self._fail(f"Node.js 不可用: {node_exe}")
+            return self._fail(on_event, f"Node.js 不可用: {node_exe}")
         if not entry_path.is_file():
-            return self._fail(f"PiWeb 入口不存在: {entry_path}")
+            return self._fail(on_event, f"PiWeb 入口不存在: {entry_path}")
 
         with self._lock:
             current = self._process
@@ -551,6 +555,7 @@ class BackendManager:
             with self._lock:
                 self._existing_service = True
             self._emit(
+                on_event,
                 "existing",
                 f"已连接现有 PiWeb 服务：{build_url(host, port)}",
             )
@@ -609,7 +614,7 @@ class BackendManager:
             )
         except (OSError, ValueError) as exc:
             self._log.close()
-            return self._fail(f"无法启动 PiWeb 后端: {exc}")
+            return self._fail(on_event, f"无法启动 PiWeb 后端: {exc}")
 
         job: _WindowsJob | None = None
         if os.name == "nt":
@@ -621,26 +626,37 @@ class BackendManager:
                     job.close()
                 job = None
                 self._emit(
+                    on_event,
                     "warning",
                     "无法将后端加入进程组，退出时将使用兼容方式清理",
                     str(exc),
                 )
 
-        with self._lock:
-            self._process = process
-            self._job = job
-            self._existing_service = False
-        self._reader_thread = threading.Thread(
+        reader = threading.Thread(
             target=self._copy_output,
-            args=(process,),
+            args=(process, on_output),
             name="piweb-backend-output",
             daemon=True,
         )
-        self._reader_thread.start()
-        self._emit("starting", "正在启动 PiWeb 后端…", build_url(host, port))
+        with self._lock:
+            self._process = process
+            self._process_on_event = on_event
+            self._job = job
+            self._existing_service = False
+            self._reader_thread = reader
+        reader.start()
+        self._emit(on_event, "starting", "正在启动 PiWeb 后端…", build_url(host, port))
 
         if self.wait_until_ready(process=process):
-            self._emit("ready", "PiWeb 服务已就绪", build_url(host, port))
+            self._emit(on_event, "ready", "PiWeb 服务已就绪", build_url(host, port))
+            # Wait on the process, not stdout: a descendant can inherit the
+            # output pipe and keep it open after the server itself exits.
+            threading.Thread(
+                target=self._watch_exit,
+                args=(process,),
+                name="piweb-backend-exit",
+                daemon=True,
+            ).start()
             return True
 
         return_code = process.poll()
@@ -649,7 +665,7 @@ class BackendManager:
         else:
             reason = f"PiWeb 后端已退出，代码 {return_code}"
         self.stop()
-        return self._fail(reason)
+        return self._fail(on_event, reason)
 
     def wait_until_ready(
         self,
@@ -670,11 +686,25 @@ class BackendManager:
             if watched is not None and watched.poll() is not None:
                 return False
             if is_tcp_ready(host, port, timeout=self.connect_timeout):
-                return not self._closed.is_set()
+                return not self._closed.is_set() and (
+                    watched is None or watched.poll() is None
+                )
             remaining = deadline - self._monotonic()
             if remaining <= 0:
                 return False
             self._closed.wait(min(self.poll_interval, remaining))
+
+    def _watch_exit(self, process: subprocess.Popen[str]) -> None:
+        returncode = process.wait()
+        if self._closed.is_set() or self.process is not process:
+            return  # A deliberate stop need not wait behind a new start.
+        # stop() detaches the process before terminating it. Serialize the
+        # identity check, cleanup and notification with stop/start, even if
+        # Windows recycles the PID before this thread gets the lock.
+        with self._lifecycle_lock:
+            if self._closed.is_set() or self._process is not process:
+                return
+            self._stop(timeout=5.0, unexpected_exit=returncode)
 
     def stop(self, *, timeout: float = 5.0) -> None:
         """Stop only the process tree owned by this manager."""
@@ -682,11 +712,17 @@ class BackendManager:
         with self._lifecycle_lock:
             self._stop(timeout=timeout)
 
-    def _stop(self, *, timeout: float) -> None:
+    def _stop(self, *, timeout: float, unexpected_exit: int | None = None) -> None:
+        failure = (
+            None if unexpected_exit is None else f"PiWeb 后端已退出，代码 {unexpected_exit}"
+        )
         with self._lock:
             process, self._process = self._process, None
+            on_event, self._process_on_event = self._process_on_event, None
             job, self._job = self._job, None
             self._existing_service = False
+            if failure is not None:
+                self._last_error = failure
         if process is None:
             self._log.close()
             return
@@ -710,14 +746,22 @@ class BackendManager:
             if job is not None:
                 job.close()
         reader = self._reader_thread
-        self._reader_thread = None
         if reader is not None and reader is not threading.current_thread():
             reader.join(timeout=1.0)
-        self._log.write(
-            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] PiWeb stopped\n"
+        with self._lock:
+            self._reader_thread = None
+        reason = (
+            "stopped" if unexpected_exit is None else f"exited with code {unexpected_exit}"
         )
-        self._log.close()
-        self._emit("stopped", "PiWeb 服务已停止")
+        # A busy log file must not suppress the terminal service event.
+        with suppress(OSError):
+            self._log.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] PiWeb {reason}\n")
+        with suppress(OSError):
+            self._log.close()
+        if failure is None:
+            self._emit(on_event, "stopped", "PiWeb 服务已停止")
+        elif not self._closed.is_set():
+            self._emit(on_event, "failed", failure)
 
     def open_web(self) -> bool:
         return bool(webbrowser.open(self.url, new=2))
@@ -794,7 +838,11 @@ class BackendManager:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _copy_output(self, process: subprocess.Popen[str]) -> None:
+    def _copy_output(
+        self,
+        process: subprocess.Popen[str],
+        callback: Callable[[str], None] | None,
+    ) -> None:
         pipe = process.stdout
         if pipe is None:
             return
@@ -802,8 +850,12 @@ class BackendManager:
             for line in iter(pipe.readline, ""):
                 if not line:
                     break
-                self._log.write(line)
-                callback = self.on_output
+                # A blocked pipe may outlive stop's bounded join. Drain the
+                # current pipe only, never writing into a subsequent session.
+                with self._lock:
+                    if self._reader_thread is not threading.current_thread():
+                        break
+                    self._log.write(line)
                 if callback is not None:
                     try:
                         callback(line.rstrip("\r\n"))
@@ -819,14 +871,21 @@ class BackendManager:
             except OSError:
                 pass
 
-    def _fail(self, message: str) -> bool:
+    def _fail(
+        self, callback: Callable[[BackendEvent], None] | None, message: str
+    ) -> bool:
         with self._lock:
             self._last_error = message
-        self._emit("error", message)
+        self._emit(callback, "error", message)
         return False
 
-    def _emit(self, kind: str, message: str, detail: str | None = None) -> None:
-        callback = self.on_event
+    @staticmethod
+    def _emit(
+        callback: Callable[[BackendEvent], None] | None,
+        kind: str,
+        message: str,
+        detail: str | None = None,
+    ) -> None:
         if callback is None:
             return
         try:

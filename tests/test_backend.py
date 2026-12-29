@@ -12,6 +12,7 @@ from unittest import mock
 
 from piweb_launcher.backend import (
     BACKEND_CONSOLE_LOG_ENV,
+    BackendEvent,
     BackendManager,
     build_backend_command,
     build_backend_console_command,
@@ -29,13 +30,17 @@ class FakeProcess:
         self.returncode: int | None = None
         self.terminated = False
         self.killed = False
+        self.exited = threading.Event()
 
     def poll(self) -> int | None:
         return self.returncode
 
     def wait(self, timeout: float | None = None) -> int:
+        if timeout is None:
+            self.exited.wait(5)
         if self.returncode is None:
             self.returncode = 0
+        self.exited.set()
         return self.returncode
 
     def terminate(self) -> None:
@@ -217,6 +222,16 @@ class BackendManagerTests(unittest.TestCase):
         with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=True):
             self.assertFalse(manager.wait_until_ready(process=process))
 
+    def test_process_exit_during_tcp_probe_is_not_ready(self) -> None:
+        process = FakeProcess()
+
+        def connect(*args: object, **kwargs: object) -> bool:
+            process.returncode = 17
+            return True
+
+        with mock.patch("piweb_launcher.backend.is_tcp_ready", side_effect=connect):
+            self.assertFalse(BackendManager(self.log).wait_until_ready(process=process))
+
     def test_stop_allows_restart(self) -> None:
         manager = BackendManager(self.log)
         with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=True):
@@ -256,6 +271,172 @@ class BackendManagerTests(unittest.TestCase):
             self.assertFalse(manager.start(sys.executable, entry, "127.0.0.1", port))
         finally:
             manager.close()
+
+    def test_real_exit_after_ready_reports_failure_and_releases_resources(self) -> None:
+        entry = self.root / "exit_server.py"
+        entry.write_text(
+            "import os, socket, sys, time\n"
+            "listener = socket.socket()\n"
+            "listener.bind((sys.argv[2], int(sys.argv[4])))\n"
+            "listener.listen()\n"
+            "while not os.path.exists('exit.now'): time.sleep(0.01)\n"
+            "sys.exit(17)\n",
+            encoding="utf-8",
+        )
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        failed = threading.Event()
+        events: list[str] = []
+
+        def on_event(event: BackendEvent) -> None:
+            events.append(event.kind)
+            if event.kind == "failed":
+                failed.set()
+
+        with BackendManager(self.log, readiness_timeout=5, on_event=on_event) as manager:
+            self.assertTrue(manager.start(sys.executable, entry, "127.0.0.1", port))
+            self.assertIsNotNone(manager.process)
+            stream = manager._log._stream
+            reader = manager._reader_thread
+            (self.root / "exit.now").touch()
+            self.assertTrue(failed.wait(3), events)
+            self.assertIn("17", manager.last_error or "")
+            self.assertIsNone(manager.process)
+            self.assertIsNone(manager._job)
+            self.assertIsNone(manager._reader_thread)
+            self.assertTrue(stream.closed)
+            self.assertFalse(reader.is_alive())
+            manager.stop()
+            manager.stop()
+            self.assertNotIn("stopped", events)
+
+            (self.root / "exit.now").unlink()
+            self.assertTrue(manager.start(sys.executable, entry, "127.0.0.1", port))
+            self.assertIsNotNone(manager.process)
+            self.assertIsNone(manager.last_error)
+        self.assertEqual(events.count("failed"), 1)
+        self.assertEqual(events.count("stopped"), 1)
+
+    def test_callbacks_are_bound_to_the_process_at_start(self) -> None:
+        process = FakeProcess(output="original output\n")
+        events: list[str] = []
+        output: list[str] = []
+        other = mock.Mock()
+        failed = threading.Event()
+
+        def on_event(event: BackendEvent) -> None:
+            events.append(event.kind)
+            if event.kind == "failed":
+                failed.set()
+
+        def spawn(*args: object, **kwargs: object) -> FakeProcess:
+            manager.on_event = other
+            manager.on_output = other
+            return process
+
+        manager = BackendManager(
+            self.log, popen=spawn, on_event=on_event, on_output=output.append
+        )
+        with (
+            mock.patch("piweb_launcher.backend.is_tcp_ready", side_effect=[False, True]),
+            mock.patch("piweb_launcher.backend._WindowsJob") as job,
+            mock.patch("piweb_launcher.backend._terminate_process_tree"),
+            manager,
+        ):
+            self.assertTrue(manager.start(self.node, self.entry))
+            manager._reader_thread.join(1)
+            # A failure writing the final log line must not swallow the event.
+            with mock.patch.object(manager._log, "write", side_effect=OSError):
+                process.returncode = 17
+                process.exited.set()
+                self.assertTrue(failed.wait(1))
+            self.assertEqual(events, ["starting", "ready", "failed"])
+            self.assertEqual(output, ["original output"])
+            other.assert_not_called()
+            if sys.platform == "win32":
+                job.return_value.close.assert_called_once()
+
+    def test_late_output_from_stopped_process_does_not_enter_new_log(self) -> None:
+        old, new = FakeProcess(), FakeProcess(output="new line\n")
+        reading, release = threading.Event(), threading.Event()
+
+        class DelayedPipe(io.StringIO):
+            def readline(self, *args: object) -> str:
+                reading.set()
+                release.wait(5)
+                return super().readline()
+
+        old.stdout = DelayedPipe("old line\n")
+        output: list[str] = []
+        manager = BackendManager(self.log, popen=mock.Mock(side_effect=[old, new]))
+        with (
+            mock.patch(
+                "piweb_launcher.backend.is_tcp_ready",
+                side_effect=[False, True, False, True],
+            ),
+            mock.patch("piweb_launcher.backend._WindowsJob"),
+            mock.patch("piweb_launcher.backend._terminate_process_tree"),
+            manager,
+        ):
+            try:
+                self.assertTrue(manager.start(self.node, self.entry))
+                reader = manager._reader_thread
+                self.assertTrue(reading.wait(1))
+                with mock.patch.object(reader, "join"):  # Simulate a join timeout.
+                    manager.stop()
+                manager.on_output = output.append
+                self.assertTrue(manager.start(self.node, self.entry))
+            finally:
+                release.set()
+            reader.join(1)
+            manager._reader_thread.join(1)
+            self.assertEqual(output, ["new line"])
+            self.assertNotIn("old line", self.log.read_text(encoding="utf-8"))
+
+    def test_old_exit_after_restart_cannot_claim_new_process(self) -> None:
+        old, new = FakeProcess(), FakeProcess()  # Even a recycled PID is distinct.
+        waiting, release = threading.Event(), threading.Event()
+        observers: list[threading.Thread] = []
+        events: list[str] = []
+        original_wait = old.wait
+
+        def delayed_wait(timeout: float | None = None) -> int:
+            if timeout is None:
+                observers.append(threading.current_thread())
+                waiting.set()
+                release.wait(5)
+            return original_wait(timeout)
+
+        old.wait = delayed_wait
+        manager = BackendManager(
+            self.log,
+            popen=mock.Mock(side_effect=[old, new]),
+            on_event=lambda event: events.append(event.kind),
+        )
+        with (
+            mock.patch(
+                "piweb_launcher.backend.is_tcp_ready",
+                side_effect=[False, True, False, True],
+            ),
+            mock.patch("piweb_launcher.backend._WindowsJob"),
+            mock.patch("piweb_launcher.backend._terminate_process_tree"),
+            manager,
+        ):
+            try:
+                self.assertTrue(manager.start(self.node, self.entry))
+                self.assertTrue(waiting.wait(1))
+                manager.stop()
+                self.assertTrue(manager.start(self.node, self.entry))
+            finally:
+                release.set()
+            observers[0].join(1)
+            self.assertFalse(observers[0].is_alive())
+            self.assertIs(manager.process, new)
+            self.assertIsNone(manager.last_error)
+            self.assertFalse(manager._log._stream.closed)
+        self.assertEqual(events.count("stopped"), 2)
+        self.assertNotIn("failed", events)
 
     def test_close_during_spawn_cleans_up_the_late_process(self) -> None:
         process = FakeProcess()
