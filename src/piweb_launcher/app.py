@@ -150,6 +150,7 @@ class PiWebApplication:
         self._attempted_url = ""
         self._attempted_target: tuple[str, int] | None = None
         self._shared_targets: dict[tuple[str, int], None] = {}
+        self._idle_targets: set[tuple[str, int]] = set()
         self._owned_process = None
         self._registry_generation = 0
         self._registry_note = ""
@@ -252,6 +253,7 @@ class PiWebApplication:
     def _service(self, url: str = "", *, shared: bool = False, uncertain: bool = False) -> None:
         if shared and self._attempted_target:
             self._shared_targets[self._attempted_target] = None
+            self._idle_targets.discard(self._attempted_target)
         if not uncertain:
             self._owned_process = getattr(self.backend, "process", None) if url and not shared else None
         self._active_url, self._shared, self._uncertain = url, shared, uncertain
@@ -308,6 +310,11 @@ class PiWebApplication:
                 raise
         finally:
             with self._operation_lock:
+                # Only retire idle addresses after the last installation
+                # guard. A former service can return during a registry query.
+                for endpoint in self._idle_targets:
+                    self._shared_targets.pop(endpoint, None)
+                self._idle_targets.clear()
                 self._operation_thread = None
                 if not self._cancel.is_set():
                     self._busy("")
@@ -1044,8 +1051,10 @@ class PiWebApplication:
         with self._settings_lock:
             configured = (self.settings.active_host, self.settings.active_port)
         targets = dict.fromkeys((
-            *self._shared_targets, attached_target, self._attempted_target, target, configured,
+            *self._shared_targets, *self._idle_targets, attached_target,
+            self._attempted_target, target, configured,
         ))
+        self._idle_targets.clear()
         for endpoint in targets:
             if endpoint is None:
                 continue
@@ -1056,7 +1065,7 @@ class PiWebApplication:
                 reason = "Pi Web 仍在运行，请先停止服务"
             if reason:
                 return f"{build_url(*endpoint)} · {reason}"
-            self._shared_targets.pop(endpoint, None)
+            self._idle_targets.add(endpoint)
         return ""
 
     def _on_check_updates(self) -> None:

@@ -84,7 +84,7 @@ class ControllerSafetyTests(unittest.TestCase):
         self.service.start.assert_called_once()
         self.assertFalse(self.service.opens)
 
-    def test_can_start_another_service_but_updates_wait_for_every_detached_address(self):
+    def _detach_two_services(self):
         first = ("localhost", 30141)
         second = ("127.0.0.1", 42002)
         self.service.existing_service = True
@@ -95,6 +95,10 @@ class ControllerSafetyTests(unittest.TestCase):
         self.actions.on_toggle_service(*second, True)
         self.assertTrue(self.model["shared"])
         self.actions.on_toggle_service("", 0, False)
+        return first
+
+    def test_can_start_another_service_but_updates_wait_for_every_detached_address(self):
+        first = self._detach_two_services()
         # A slow HTTP response on the first address must not look like a stop.
         self.probe.side_effect = lambda *args: "仍在监听" if args == first else ""
         self.actions.on_check_updates()
@@ -106,6 +110,40 @@ class ControllerSafetyTests(unittest.TestCase):
         self.assertEqual(self.packages.install_calls, 2)
         self.assertEqual(self.service.start.call_count, 2)
         self.assertFalse(self.model["active_url"])
+
+    def test_detached_address_can_reopen_during_registry_query(self):
+        first = self._detach_two_services()
+        self.probe.side_effect = lambda *target: (
+            "已恢复监听" if target == first and self.packages.check_calls else ""
+        )
+        self.actions.on_check_updates()
+        self.assertEqual(self.packages.check_calls, 1)
+        self.assertEqual(self.packages.install_calls, 0)
+        self.assertIn("localhost:30141", self.app.window.statuses[-1][1])
+        # A blocked address must still be protected on the next attempt.
+        self.actions.on_check_updates()
+        self.assertEqual(self.packages.check_calls, 1)
+        self.assertEqual(self.packages.install_calls, 0)
+
+    def test_all_idle_addresses_allow_updates_and_old_targets_are_released(self):
+        first = self._detach_two_services()
+        self.actions.on_check_updates()
+        self.assertEqual(self.packages.install_calls, 2)
+        self.assertFalse(self.model["active_url"])
+        self.probe.reset_mock()
+        self.actions.on_check_updates()
+        self.assertEqual(self.packages.check_calls, 2)
+        self.assertNotIn(first, [call.args for call in self.probe.call_args_list])
+
+    def test_automatic_update_rechecks_previous_address_between_packages(self):
+        first = self._detach_two_services()
+        self.actions.on_auto_update_changed(True)
+        self.probe.side_effect = lambda *target: (
+            "已恢复监听" if target == first and self.packages.install_calls else ""
+        )
+        self.app._bootstrap()
+        self.assertEqual(self.packages.install_calls, 1)
+        self.assertIn("localhost:30141", self.model["update_summary"])
 
     def test_guard_is_repeated_before_the_second_install(self):
         self.actions.on_auto_update_changed(True)
