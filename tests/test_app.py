@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from piweb_launcher.app import PiWebApplication
 from piweb_launcher.models import (
@@ -234,6 +234,11 @@ class _Mutex:
 
 
 class ApplicationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # The in-memory backend has no system listener. Keep the package
+        # fixtures independent of any real service on the default port.
+        self.enterContext(patch("piweb_launcher.app._port_problem", return_value=""))
+
     def _application(
         self,
         root: Path,

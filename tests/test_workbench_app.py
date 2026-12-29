@@ -84,6 +84,9 @@ class _Backend(fixtures._Backend):
 class WorkbenchTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # The real bind probe has separate, ephemeral-port coverage in
+        # test_controller_safety. This backend and its listeners are fakes.
+        self.enterContext(patch.object(app, "_port_problem", return_value=""))
         self.ready = self.enterContext(
             patch.object(backend, "is_piweb_ready", return_value=False, create=True)
         )
