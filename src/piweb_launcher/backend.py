@@ -168,13 +168,21 @@ def _probe_piweb(host: str, port: int, *, timeout: float) -> bool | None:
             return False
         headers = http.client.parse_headers(io.BytesIO(fields))
         if match[1] == b"401":
-            # Password-protected Pi Web has its own Basic challenge.
-            challenge = headers.get("WWW-Authenticate", "")
-            return bool(re.match(r'Basic\s+realm="Pi\s*Web"(?:,|$)', challenge, re.I))
+            # Pi Web 0.8.11 sends no HTML here. Match its full challenge,
+            # keeping the realm case- and whitespace-sensitive.
+            challenges = headers.get_all("WWW-Authenticate", [])
+            return len(challenges) == 1 and bool(re.fullmatch(
+                r'(?i:Basic[ \t]+realm)="Pi Web"[ \t]*,[ \t]*(?i:charset="UTF-8")',
+                challenges[0].strip(),
+            ))
         return (
             headers.get_content_type() == "text/html"
             and bool(re.search(rb"<title\b[^>]*>\s*Pi\s*Web\s*</title>", page, re.I))
-            and (b"/_next/" in page or b"pi coding agent" in page.lower())
+            and bool(re.search(
+                rb"""<(?:script|link)\b[^>]*\s(?:src|href)=["']/_next/static/[^"']+["']""",
+                page,
+                re.I,
+            ))
         )
     except (OSError, ValueError, http.client.HTTPException):
         return False

@@ -240,7 +240,8 @@ class BackendManagerTests(unittest.TestCase):
             (200, {"Content-Type": "text/html"}, b"<title>Pi Web</title>", False),
             (200, {"Content-Type": "text/plain"}, PIWEB_PAGE, False),
             (200, {"Content-Type": "text/html"}, b"x" * 65536 + PIWEB_PAGE, False),
-            (200, {"Content-Type": "text/html"}, b"<title>PiWeb</title>/_next/", True),
+            (200, {"Content-Type": "text/html"}, b"<title>PiWeb</title>/_next/", False),
+            (200, {"Content-Type": "text/html"}, b"<title>PiWeb</title><link href='/_next/static/style.css'>", True),
         ):
             with self.subTest(status=status, headers=headers, expected=expected):
                 self.reply = status, headers, body
@@ -251,6 +252,49 @@ class BackendManagerTests(unittest.TestCase):
                 self.assertEqual(path, "/")
                 self.assertNotIn("Cookie", sent)
                 self.assertNotIn("Authorization", sent)
+
+    def test_lookalike_html_cannot_be_reused_or_opened(self) -> None:
+        host, port = "127.0.0.1", self._serve()
+        for page in (
+            b"<title>Pi Web</title>Pi Coding Agent",
+            b'<title>Pi Web</title><meta name="description" content="Pi Web interface for the pi coding agent"/>',
+            b"<title>Pi Web</title>Example: /_next/static/app.js",
+        ):
+            self.reply = 200, {"Content-Type": "text/html"}, page
+            spawn = mock.Mock()
+            with (
+                self.subTest(page=page),
+                mock.patch.object(backend.webbrowser, "open") as browser,
+                BackendManager(self.log, popen=spawn) as manager,
+            ):
+                self.assertFalse(backend.is_piweb_ready(host, port))
+                self.assertFalse(manager.start(self.node, self.entry, host, port))
+                self.assertIn("占用", manager.last_error or "")
+                self.assertFalse(manager.existing_service)
+                self.assertFalse(manager.open_web())
+                browser.assert_not_called()
+                spawn.assert_not_called()
+
+    def test_password_entry_requires_distinct_piweb_challenge(self) -> None:
+        host, port = "127.0.0.1", self._serve()
+        # Pi Web 0.8.11 returns plain text, without an HTML title or assets.
+        for challenge, expected in (
+            ('Basic realm="Pi Web", charset="UTF-8"', True),
+            ('Basic realm="Pi Web"', False),
+            ('Basic realm="PiWeb", charset="UTF-8"', False),
+            ('Basic realm="pi web", charset="UTF-8"', False),
+            ('Basic realm="Pi  Web", charset="UTF-8"', False),
+            ('Basic realm="Pi Web", charset="ascii"', False),
+            ('Basic realm="Pi Web", charset="UTF-8", realm="Other"', False),
+        ):
+            with self.subTest(challenge=challenge):
+                self.reply = (
+                    401,
+                    {"WWW-Authenticate": challenge, "Content-Type": "text/plain;charset=UTF-8"},
+                    b"Authentication required",
+                )
+                self.assertEqual(backend.is_piweb_ready(host, port), expected)
+                self.assertNotIn("Authorization", self.requests[-1][1])
 
     def test_silent_listener_is_occupied_and_probe_is_bounded(self) -> None:
         spawn = mock.Mock()
