@@ -66,6 +66,7 @@ class State:
     known: bool = False
     busy: bool = False
     uncertain: bool = False
+    can_stop_owned: bool = False
     operation: str = ""
     shared: bool = False
     status: str = ""
@@ -82,6 +83,7 @@ class State:
     active_url: str = ""
     target_url: str = ""
     can_check: bool = False
+    can_recheck: bool = False
     recent: tuple = ()
     log: str = "launcher"
     has_log: bool = False
@@ -114,9 +116,13 @@ class State:
         return self.running and bool(self.active_url) and self.active_url.rstrip("/") != self.target_url.rstrip("/")
 
     @property
+    def owned_unready(self):
+        return self.uncertain and self.can_stop_owned and not self.shared
+
+    @property
     def service_label(self):
         if self.uncertain:
-            return "待核对"
+            return "未就绪" if self.owned_unready else "待核对"
         if self.busy:
             return "处理中"
         if self.running:
@@ -404,13 +410,16 @@ class Layout:
         x, y, w, p, s = self.x, self.h-88, self.width, self.p, self.s
         self.card(Box(x, y, w, 72), 26, solid=True)
         name, label, icon = s.primary
-        secondary = s.running and not s.uncertain
+        secondary = s.owned_unready or (s.running and not s.uncertain)
         right = x+w-18-134-(120 if secondary else 0)
         tone = self.status_color
         title = s.status or "正在核对服务状态"
         detail = s.error or s.detail
-        if s.uncertain:
-            title = "启动结果待确认"
+        if s.owned_unready:
+            title = "本机服务进程仍在运行"
+            detail = s.error or "服务未就绪，可重新核对或停止服务"
+        elif s.uncertain:
+            title = "服务状态待确认"
             detail = s.error or "核对当前服务状态后再操作"
         elif not s.busy and s.validation and not s.running:
             title, detail, tone = "地址需要修正", s.validation, p.amber
@@ -434,11 +443,13 @@ class Layout:
             self.text(Box(right-77, y+19, 61, 34), "状态详情", color, 12)
         self.ring("details", info, 17)
         if secondary:
-            self.button("service", Box(right, y+16, 110, 40),
+            self.button("stop_owned" if s.owned_unready else "service", Box(right, y+16, 110, 40),
                         "断开连接" if s.shared else "停止服务",
                         "disconnect" if s.shared else "stop", disable="正在操作" if s.busy else "")
-        self.button(name, Box(x+w-152, y+15, 134, 42), label, icon, main=True,
-                    disable="等待操作完成" if name == "wait" else "")
+        disabled = "等待操作完成" if name == "wait" else ""
+        if name == "verify" and not s.can_recheck:
+            disabled = "当前版本不支持核对，请查看运行日志"
+        self.button(name, Box(x+w-152, y+15, 134, 42), label, icon, main=True, disable=disabled)
 
     def _dialog(self):
         s, p = self.s, self.p
@@ -468,12 +479,18 @@ class Layout:
         elif s.shared:
             title, ok = "断开连接并退出？", "断开并退出"
             lines = ("PiWeb 正在复用外部服务。", "退出启动器后，外部服务会继续运行。")
+        elif s.owned_unready:
+            title, ok = "停止服务并退出？", "停止并退出"
+            lines = ("本机进程仍在运行，但服务尚未就绪。", "退出将停止启动器管理的 Pi Web 进程。")
         elif s.uncertain:
             title, ok = "服务状态待确认，仍要退出？", "确认退出"
             lines = ("目前还不能确认服务是否已启动。", "建议取消并重新核对，退出不会停止外部服务。")
         elif s.busy and not s.running:
             title, ok = "中断当前操作并退出？", "确认退出"
             lines = ("启动器仍在处理任务。", "再次打开时会重新检查环境与服务状态。")
+        elif not s.running:
+            title, ok = "退出 PiWeb 启动器？", "确认退出"
+            lines = ("当前服务已停止。", "如需重新启动服务，请先取消退出。")
         else:
             title, ok = "停止服务并退出？", "停止并退出"
             lines = ("退出将停止由启动器管理的 Pi Web 服务。", "网页连接会中断，请先保存正在进行的工作。")

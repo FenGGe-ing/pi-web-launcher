@@ -247,6 +247,281 @@ class ControllerBridgeTests(unittest.TestCase):
         self.assertEqual(w._state.unread, (1, 2))
         self.assertEqual(w._streams["backend"].text, "diagnostic\r\nline two")
 
+    def pending_recheck(self):
+        w = self.window(on_toggle_service=Mock(), on_check_updates=Mock(), on_recheck=Mock(),
+                        on_target_changed=Mock(), on_open_web=Mock())
+        w.set_active_target("127.0.0.1", 42110, False)
+        w.set_service_state(True)
+        w.set_workbench(active_url="http://localhost:30141/")
+        # A failed browser probe leaves only the original controller attempt.
+        w.set_service_state(False)
+        w.set_workbench(active_url="", shared=False, uncertain=True)
+        return w
+
+    def post_failure(self, w):
+        def failed():
+            w.set_service_state(False)
+            w.set_workbench(active_url="", shared=False, uncertain=False)
+            w.set_status("后端异常退出", "进程已结束", "error")
+
+        with patch("piweb_launcher.ui._api") as api:
+            event = threading.Thread(target=failed)
+            event.start()
+            event.join()
+            api.return_value.user32.PostMessageW.assert_called_once()
+
+    def assert_no_mutation(self, w):
+        w._handlers.on_toggle_service.assert_not_called()
+        w._handlers.on_target_changed.assert_not_called()
+        w._handlers.on_check_updates.assert_not_called()
+        w._handlers.on_open_web.assert_not_called()
+
+    def test_recheck_has_no_target_and_latches_until_worker_finishes(self):
+        w = self.pending_recheck()
+        self.assertEqual(w._state.primary[0], "verify")
+        with patch("piweb_launcher.ui.threading.Thread") as thread:
+            w._activate("service")
+            thread.assert_not_called()
+            w._activate("verify")
+            self.assertTrue(w._state.busy)
+            w._activate("verify")
+            w._activate("service")
+            thread.assert_called_once()
+            w.set_workbench(theme="dark", error="核对中")
+            thread.call_args.kwargs["target"]()
+        w._handlers.on_recheck.assert_called_once_with()
+        self.assertFalse(w._state.busy)
+        self.assert_no_mutation(w)
+
+    def test_failed_before_drain_or_stale_verify_click_never_starts(self):
+        w = self.pending_recheck()
+        self.post_failure(w)
+        self.assertTrue(w._state.uncertain)
+        with patch("piweb_launcher.ui.threading.Thread") as thread:
+            w._activate("verify")
+            w._drain_pending()
+            self.assertEqual(w._state.primary[0], "service")
+            w._activate("verify")
+            thread.assert_not_called()
+        w._handlers.on_recheck.assert_not_called()
+        self.assert_no_mutation(w)
+
+    def test_recheck_expires_before_worker_even_if_another_attempt_is_uncertain(self):
+        for timing in ("queued", "drained", "next_attempt"):
+            with self.subTest(timing=timing):
+                w = self.pending_recheck()
+                with patch("piweb_launcher.ui.threading.Thread") as thread:
+                    w._activate("verify")
+                    worker = thread.call_args.kwargs["target"]
+                self.post_failure(w)
+                if timing != "queued":
+                    w._drain_pending()
+                if timing == "next_attempt":
+                    w.set_workbench(uncertain=True)
+                worker()
+                self.assertFalse(w._state.busy)
+                w._handlers.on_recheck.assert_not_called()
+                self.assert_no_mutation(w)
+
+    def test_missing_recheck_handler_never_falls_back_to_legacy_toggle(self):
+        toggle = Mock()
+        for legacy in (WindowHandlers(toggle, None, None, None, None, None), {"toggle": toggle}):
+            w = self.window()
+            w._handlers = legacy
+            w.set_workbench(uncertain=True)
+            w._layout = Layout(960, 640, w._state)
+            self.assertNotIn("verify", w._layout.tabs)
+            self.assertIn("verify", w._layout.disabled)
+            w._toast = Mock()
+            with patch("piweb_launcher.ui.threading.Thread") as thread:
+                w._activate("verify")
+                thread.assert_not_called()
+            w._toast.assert_called_once()
+            toggle.assert_not_called()
+
+    def test_disabled_custom_address_never_reaches_start_or_stop(self):
+        for running in (True, False):
+            w = self.window(on_toggle_service=Mock())
+            w.set_active_target("127.0.0.1", 42110, False)
+            w.set_service_state(running)
+            with patch("piweb_launcher.ui.threading.Thread") as thread:
+                w._activate("service")
+                thread.call_args.kwargs["target"]()
+            w._handlers.on_toggle_service.assert_called_once_with("localhost", 30141, not running)
+            self.assertEqual(w.get_target(), ("127.0.0.1", 42110, False))
+
+    def test_wildcard_bind_keeps_raw_input_but_displays_and_copies_loopback(self):
+        for bind, visit in (("0.0.0.0", "127.0.0.1"), ("::", "[::1]")):
+            with self.subTest(bind=bind):
+                url = f"http://{visit}:30141"
+                w = self.window()
+                w._copy, w._invoke = Mock(), Mock()
+                w.set_active_target(bind, 30141, True)
+                w.set_service_state(False)
+                self.assertEqual(w._state.target_url, url + "/")
+                w._activate("copy_url")
+                w._copy.assert_called_once_with(url + "/")
+                w._activate("service")
+                w._invoke.assert_called_once_with("on_toggle_service", bind, 30141, True)
+                w.set_service_state(True)
+                w.set_workbench(active_url=url)
+                self.assertFalse(w._state.changed)
+                self.assertEqual(w.get_target(), (bind, 30141, True))
+                w._copy.reset_mock()
+                w._activate("copy_url")
+                w._copy.assert_called_once_with(url)
+                w._write_text(w._port_edit, "30142")
+                w._sync_state()
+                self.assertTrue(w._state.changed)
+
+    def test_owned_unready_has_distinct_stop_and_recheck_keyboard_actions(self):
+        for action, key in (("stop_owned", 32), ("verify", 13)):
+            with self.subTest(action=action):
+                w = self.pending_recheck()
+                w.set_workbench(can_stop_owned=True)
+                w.set_workbench(theme="dark", error="HTTP 503")
+                w._layout = Layout(960, 640, w._state)
+                self.assertEqual(w._layout.tabs[-3:], ["details", "stop_owned", "verify"])
+                self.assertNotIn("service", w._layout.hits)
+                with (patch("piweb_launcher.ui_host.win._api") as api,
+                      patch("piweb_launcher.ui.threading.Thread") as thread):
+                    api.return_value.user32.GetKeyState.return_value = 0
+                    w._focus = "details"
+                    w._key(9)
+                    if action == "verify":
+                        w._key(9)
+                    self.assertEqual(w._focus, action)
+                    w._key(key)
+                    w._key(key, repeated=True)
+                    thread.assert_called_once()
+                    self.assertIn("stop_owned", Layout(960, 640, w._state).disabled)
+                    thread.call_args.kwargs["target"]()
+                if action == "verify":
+                    w._handlers.on_recheck.assert_called_once_with()
+                    self.assert_no_mutation(w)
+                else:
+                    w._handlers.on_toggle_service.assert_called_once_with("localhost", 30141, False)
+                    w._handlers.on_recheck.assert_not_called()
+                    w._handlers.on_target_changed.assert_not_called()
+
+    def test_unready_stop_requires_current_ownership_and_never_stops_shared(self):
+        w = self.pending_recheck()
+        self.assertNotIn("stop_owned", Layout(960, 640, w._state).hits)
+        w.set_workbench(can_stop_owned=True)
+        w._request_close()
+        self.assertEqual(w._focus, "cancel")
+        dialog = Layout(960, 640, w._state)
+        self.assertIn("停止服务并退出？", [args[1] for name, args, _ in dialog.ops if name == "text"])
+        w._state.modal = ""
+        with patch("piweb_launcher.ui.threading.Thread") as thread:
+            w._activate("stop_owned")
+            worker = thread.call_args.kwargs["target"]
+        w.set_workbench(shared=True, can_stop_owned=True)
+        worker()
+        self.assertFalse(w._state.can_stop_owned)
+        w.set_workbench(shared=False)
+        self.assertNotIn("stop_owned", Layout(960, 640, w._state).hits)
+        w.set_workbench(can_stop_owned=True)
+        w.set_service_state(False)
+        self.assertFalse(w._state.owned_unready)
+        with patch("piweb_launcher.ui.threading.Thread") as thread:
+            w._activate("stop_owned")
+            thread.assert_not_called()
+        self.assert_no_mutation(w)
+
+    def test_confirmed_exit_cancels_auto_open_before_slow_pending_save(self):
+        cancelled, writing, ready = threading.Event(), threading.Event(), threading.Event()
+        opened, saved = [], []
+
+        def slow_save(*target):
+            writing.set()
+            saved.append((target, ready.wait(2)))
+
+        def bootstrap():
+            if writing.wait(2) and not cancelled.is_set():
+                opened.append(True)
+            ready.set()
+
+        w = self.window(on_exit=Mock(side_effect=cancelled.set), on_target_changed=slow_save,
+                        on_toggle_service=Mock())
+        w._destroy_native_window = Mock()
+        w._dismiss = lambda: setattr(w._state, "modal", "")
+        w.set_active_target("localhost", 30141, True)
+        w.set_busy(True)
+        w._write_text(w._port_edit, "40118")
+        w._target_save_timer_active = True
+        w._request_close()
+        self.assertEqual(w._focus, "cancel")
+        w._activate("cancel")
+        self.assertFalse(cancelled.is_set() or writing.is_set())
+        w._handlers.on_toggle_service.assert_not_called()
+        w._request_close()
+        thread = threading.Thread(target=bootstrap)
+        thread.start()
+        with patch("piweb_launcher.ui._api") as api:
+            w._activate("confirm")
+            w._begin_close()
+            api.return_value.user32.KillTimer.assert_called_once()
+        thread.join()
+        self.assertEqual(opened, [])
+        self.assertEqual(saved, [(("localhost", 40118, True), True)])
+        w._handlers.on_exit.assert_called_once_with()
+        w._destroy_native_window.assert_called_once_with()
+
+    def test_stop_focus_and_press_do_not_turn_into_a_start(self):
+        w = self.window()
+        w.set_service_state(True)
+        w._focus = w._pressed = "service"
+        w.set_service_state(False)
+        self.assertIsNone(w._pressed)
+        self.assertIsNone(w._focus)
+
+    def test_changed_service_clears_old_confirmation_and_restore_focus(self):
+        w = self.window()
+        w.set_service_state(True)
+        w._focus = "service"
+        w._request_close()
+        w._focus = w._pressed = "confirm"
+        w.set_service_state(False)
+        self.assertEqual(w._focus, "cancel")
+        self.assertIsNone(w._pressed)
+        dialog = Layout(960, 640, w._state)
+        self.assertIn("退出 PiWeb 启动器？", [args[1] for name, args, _ in dialog.ops if name == "text"])
+        w._layout = Layout(960, 640, State(known=True))
+        w._dismiss()
+        self.assertIsNone(w._focus)
+
+    def test_service_change_while_flushing_target_cancels_action(self):
+        w = self.window(on_toggle_service=Mock())
+        w.set_service_state(False)
+        w._handlers.on_target_changed = lambda *_: w.set_service_state(True)
+        with patch("piweb_launcher.ui.threading.Thread") as thread:
+            w._activate("service")
+            thread.assert_not_called()
+
+    def test_delayed_web_toggle_and_update_do_not_target_replacement_service(self):
+        for action in ("web", "start", "stop", "update"):
+            with self.subTest(action=action):
+                w = self.window(on_toggle_service=Mock(), on_open_web=Mock(),
+                                on_check_updates=Mock(), on_recheck=Mock())
+                w.set_service_state(action in ("web", "stop"))
+                if w._state.running:
+                    w.set_workbench(active_url="http://localhost:30141/")
+                with patch("piweb_launcher.ui.threading.Thread") as thread:
+                    if action == "update":
+                        w._dismiss = lambda: setattr(w._state, "modal", "")
+                        w._activate("update")
+                        w._activate("confirm")
+                    else:
+                        w._activate("web" if action == "web" else "service")
+                    worker = thread.call_args.kwargs["target"]
+                w.set_service_state(True)
+                w.set_workbench(active_url="http://localhost:50001/", shared=True)
+                worker()
+                for callback in (w._handlers.on_toggle_service, w._handlers.on_open_web,
+                                 w._handlers.on_check_updates, w._handlers.on_recheck):
+                    callback.assert_not_called()
+
 
 class LogTests(unittest.TestCase):
     def test_line_and_character_limits_include_extreme_lines(self):
