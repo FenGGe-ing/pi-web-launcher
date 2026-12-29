@@ -16,6 +16,8 @@ using System.Threading;
 public sealed class PiWebProbe
 {
     public int RootPid, WindowPid, Width, Height, MonitorDpi, LayoutDpi, Radius;
+    public bool ForcedCleanup;
+    bool preview;
     public int Cycles, MouseMessages, GdiObjectsBefore, GdiObjectsAfter;
     public int GdiObjectDelta { get { return GdiObjectsAfter - GdiObjectsBefore; } }
 
@@ -73,6 +75,8 @@ public sealed class PiWebProbe
     [DllImport("user32")] static extern bool EnumDesktopWindows(IntPtr desk, EnumProc callback, IntPtr data);
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32", CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder name, int length);
+    [DllImport("user32")] static extern IntPtr GetClassLongPtrW(IntPtr hwnd, int index);
+    [DllImport("user32")] static extern int GetClassLongW(IntPtr hwnd, int index);
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32")] static extern bool IsZoomed(IntPtr hwnd);
     [DllImport("user32")] static extern int GetDpiForWindow(IntPtr hwnd);
@@ -125,6 +129,16 @@ public sealed class PiWebProbe
         Check(QueryInformationJobObject(job, 1, out account, Marshal.SizeOf(typeof(Accounting)),
             IntPtr.Zero), "QueryInformationJobObject");
         return account.active != 0;
+    }
+
+    bool WaitForExit(int milliseconds)
+    {
+        var timer = Stopwatch.StartNew();
+        while (Alive()) {
+            if (timer.ElapsedMilliseconds >= milliseconds) return false;
+            Thread.Sleep(25);
+        }
+        return true;
     }
 
     bool Find(IntPtr hwnd, IntPtr unused)
@@ -257,6 +271,11 @@ public sealed class PiWebProbe
             MaskCorners(rgba);
             if (!String.IsNullOrEmpty(icon)) {
                 IntPtr handle = Send(0x7f, 1, 0); // WM_GETICON, ICON_BIG
+                // The workbench registers its icon on the window class and
+                // therefore need not have a per-window WM_SETICON override.
+                if (handle == IntPtr.Zero)
+                    handle = IntPtr.Size == 8 ? GetClassLongPtrW(Target(), -14)
+                        : (IntPtr)GetClassLongW(Target(), -14); // GCLP_HICON
                 if (handle == IntPtr.Zero) throw new InvalidOperationException("No window icon.");
                 using (var native = Icon.FromHandle(handle))
                 using (var bitmap = native.ToBitmap()) Save(bitmap, icon);
@@ -331,7 +350,15 @@ public sealed class PiWebProbe
             else Capture(file, icon);
         } catch (Exception ex) { failure = ex; }
         finally {
-            if (OwnsWindow()) PostMessageW(window, 0x10, IntPtr.Zero, IntPtr.Zero);
+            if (OwnsWindow() && PostMessageW(window, 0x10, IntPtr.Zero, IntPtr.Zero)
+                && preview && LayoutDpi > 0 && Width >= Scale(700)) {
+                // A running/busy workbench opens an exit prompt focused on
+                // Cancel. Confirm in this synthetic preview only. Let the
+                // onefile parent remove its own extracted DLLs before exiting.
+                Thread.Sleep(150);
+                if (OwnsWindow()) PostMessageW(window, 0x100, (IntPtr)9, IntPtr.Zero);  // Tab
+                if (OwnsWindow()) PostMessageW(window, 0x100, (IntPtr)13, IntPtr.Zero); // Enter
+            }
             if (owner != IntPtr.Zero) CloseHandle(owner);
         }
     }
@@ -340,6 +367,7 @@ public sealed class PiWebProbe
         int seconds, int width, int height, int dpi, bool maximize, int cycles, string file, string icon)
     {
         var probe = new PiWebProbe { Cycles = cycles };
+        probe.preview = (string)environment["PIWEB_LAUNCHER_UI_PREVIEW"] == "1";
         string name = "PiWebProbe_" + Guid.NewGuid().ToString("N");
         probe.desktop = CreateDesktopW(name, IntPtr.Zero, IntPtr.Zero, 0, 0x1ff, IntPtr.Zero);
         Check(probe.desktop != IntPtr.Zero, "CreateDesktop");
@@ -356,19 +384,21 @@ public sealed class PiWebProbe
             worker.IsBackground = true;
             worker.Start();
             if (!worker.Join(TimeSpan.FromSeconds(seconds))) {
-                TerminateJobObject(probe.job, 1);
+                Check(TerminateJobObject(probe.job, 1), "Terminate preview on timeout");
                 worker.Join(2000);
                 throw new TimeoutException("Timed out waiting for the isolated PiWeb window.");
             }
-            for (int i = 0; i < 100 && probe.Alive(); i++) Thread.Sleep(20);
             if (probe.failure != null) throw probe.failure;
+            probe.WaitForExit(5000);
             return probe;
         } finally {
             if (probe.job != IntPtr.Zero) {
                 try {
                     if (probe.Alive()) {
-                        TerminateJobObject(probe.job, 1);
-                        for (int i = 0; i < 100 && probe.Alive(); i++) Thread.Sleep(20);
+                        probe.ForcedCleanup = true;
+                        Check(TerminateJobObject(probe.job, 1), "Terminate preview descendants");
+                        if (!probe.WaitForExit(5000))
+                            throw new TimeoutException("Preview job still active for root PID " + probe.RootPid);
                     }
                 } finally { CloseHandle(probe.job); }
             }

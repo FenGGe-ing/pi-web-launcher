@@ -1,3 +1,30 @@
+function Remove-PiWebPreviewScratch {
+    param([string]$Parent, [string]$Scratch)
+    # A process may have exited a moment before Windows releases an extracted
+    # onefile DLL. Retry both sharing violations and transient access denials.
+    for ($attempt = 1; $attempt -le 25; $attempt++) {
+        if (-not (Test-Path -LiteralPath $Scratch -PathType Container -ErrorAction Stop)) { return }
+        $resolved = (Resolve-Path -LiteralPath $Scratch -ErrorAction Stop).Path
+        if ($resolved -ne $Scratch -or (Split-Path -Parent $resolved) -ne $Parent -or
+            (Split-Path -Leaf $resolved) -notmatch '^preview-[0-9a-f]{32}$' -or
+            ((Get-Item -LiteralPath $Parent).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            ((Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected preview directory; refusing to remove $Scratch"
+        }
+        try {
+            # Directory.Delete treats nested reparse points as links. Never
+            # change permissions, clear read-only flags or follow junctions.
+            [IO.Directory]::Delete($resolved, $true)
+            return
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -eq 25) {
+                throw "Could not remove preview directory $resolved after $attempt attempts: $($_.Exception.GetBaseException().Message)"
+            }
+            Start-Sleep -Milliseconds 150
+        }
+    }
+}
+
 # Shared only by the two preview entry points. Keep the child environment allowlisted:
 # inherited PREFLIGHT_TEST, credentials or a user npm configuration change what runs.
 function Invoke-PiWebPreview {
@@ -36,9 +63,13 @@ function Invoke-PiWebPreview {
         if ($IconOutputPath -eq $OutputPath) { throw 'Use different image and icon paths.' }
     }
 
-    $scratch = Join-Path $root ('artifacts\preview-' + [guid]::NewGuid().ToString('N'))
+    $parent = Join-Path $root 'artifacts'
+    $scratch = Join-Path $parent ('preview-' + [guid]::NewGuid().ToString('N'))
     $oldTemp, $oldTmp = $env:TEMP, $env:TMP
-    [void][IO.Directory]::CreateDirectory($scratch)
+    if ([IO.Directory]::CreateDirectory($parent).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to create a preview under a redirected directory: $parent"
+    }
+    [void](New-Item -ItemType Directory -Path $scratch -ErrorAction Stop)
     try {
         $env:TEMP = $env:TMP = $scratch
         if (-not ('PiWebProbe' -as [type])) {
@@ -93,19 +124,6 @@ function Invoke-PiWebPreview {
         }
     } finally {
         $env:TEMP, $env:TMP = $oldTemp, $oldTmp
-        $resolved = (Resolve-Path -LiteralPath $scratch).Path
-        if ($resolved -eq $scratch -and (Split-Path -Parent $resolved) -eq (Join-Path $root 'artifacts')) {
-            # A killed process can release its working directory just after
-            # the job's active count reaches zero. Bound the sharing retry.
-            for ($attempt = 0; $attempt -lt 10; $attempt++) {
-                try {
-                    Remove-Item -LiteralPath $resolved -Force -Recurse -ErrorAction Stop
-                    break
-                } catch [IO.IOException] {
-                    if ($attempt -eq 9) { throw }
-                    Start-Sleep -Milliseconds 50
-                }
-            }
-        }
+        Remove-PiWebPreviewScratch -Parent $parent -Scratch $scratch
     }
 }

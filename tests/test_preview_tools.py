@@ -75,7 +75,8 @@ ModernPiWebWindow().run()
         result = self.run_tool(child, r"""
 $capture = Join-Path $env:TEST_TOOLS 'capture_ui_preview.ps1'
 $output = Join-Path $PSScriptRoot 'result.png'
-$log = & $capture @options -Verbose -Page settings -Theme dark -State busy -AutoUpdateOff -Dpi 96 -OutputPath $output 4>&1 | Out-String
+$log = & $capture @options -Verbose -Page settings -Theme dark -State busy -AutoUpdateOff -Dpi 96 -OutputPath $output -IconOutputPath icon.png 4>&1 | Out-String
+if (!(Test-Path -LiteralPath 'icon.png')) { throw 'Missing icon' }
 if ($log -notmatch ('WindowPid\s*:\s*' + (Get-Content -LiteralPath 'pid') + '\b')) { throw $log }
 if ($log -notmatch 'Radius\s*:\s*(\d+)') { throw $log }
 $check = Join-Path $env:TEST_TOOLS 'check_ui_corners.ps1'
@@ -127,3 +128,36 @@ Path(__file__).with_name('scenario').write_text(
 """)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Use both -Width and -Height", result.stderr)
+
+    def test_scratch_cleanup_retries_locks_and_reports_permanent_errors(self) -> None:
+        result = self.run_tool("", r"""
+. (Join-Path $env:TEST_TOOLS 'preview_window.ps1')
+$parent = Join-Path $PSScriptRoot 'artifacts'
+$scratch = Join-Path $parent ('preview-' + [guid]::NewGuid().ToString('N'))
+$mei = [IO.Directory]::CreateDirectory((Join-Path $scratch '_MEI123'))
+$dll = Join-Path $mei.FullName 'test.dll'
+$handle = [IO.File]::Open($dll, 'CreateNew', 'ReadWrite', 'None')
+$script:retries = 0
+function Start-Sleep {
+    param($Milliseconds)
+    $script:retries++
+    if ($script:retries -eq 2) { $handle.Dispose() }
+}
+try { Remove-PiWebPreviewScratch -Parent $parent -Scratch $scratch }
+finally { $handle.Dispose() }
+if ($script:retries -ne 2 -or (Test-Path -LiteralPath $scratch)) { throw 'lock retry failed' }
+[void][IO.Directory]::CreateDirectory($mei.FullName)
+[IO.File]::WriteAllText($dll, 'read-only')
+[IO.File]::SetAttributes($dll, 'ReadOnly')
+try {
+    Remove-PiWebPreviewScratch -Parent $parent -Scratch $scratch
+    throw 'Suppressed a permanent error'
+} catch {
+    if ($_ -notmatch 'after 25 attempts' -or !([IO.File]::GetAttributes($dll) -band 1)) { throw }
+} finally { [IO.File]::SetAttributes($dll, 'Normal') }
+Remove-PiWebPreviewScratch -Parent $parent -Scratch $scratch
+$unrelated = [IO.Directory]::CreateDirectory((Join-Path $parent 'other'))
+try { Remove-PiWebPreviewScratch -Parent $parent -Scratch $unrelated.FullName; throw 'Removed sibling' }
+catch { if ($_ -notmatch 'refusing to remove' -or !(Test-Path $unrelated.FullName)) { throw } }
+""")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
