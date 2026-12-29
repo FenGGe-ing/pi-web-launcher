@@ -214,6 +214,72 @@ class ControllerBridgeTests(unittest.TestCase):
             self.assertFalse(w._state.busy)
             w._handlers.on_toggle_service.assert_called_once_with("localhost", 30141, True)
 
+    def test_new_start_click_within_100ms_of_confirmed_stop(self):
+        for stop in ("service", "stop_owned"):
+            with self.subTest(stop=stop), patch("piweb_launcher.ui_host.win._api") as api:
+                def complete(host, port, start):
+                    w.set_service_state(start)
+                    w.set_workbench(uncertain=False, can_stop_owned=False,
+                                    active_url=f"http://{host}:{port}" if start else "")
+                    w._activate("service")  # Still in flight until the callback returns.
+
+                w = self.window(on_toggle_service=Mock(side_effect=complete))
+                w._dpi = 96
+                w._details = Mock()
+                api.return_value.user32.GetKeyState.return_value = 0
+                owned = stop == "stop_owned"
+                w.set_service_state(not owned)
+                w.set_workbench(uncertain=owned, can_stop_owned=owned,
+                                active_url="" if owned else "http://localhost:30141")
+                w._layout = Layout(960, 640, w._state)
+                old = w._layout.hits[stop]
+
+                def click(box):
+                    for down in (True, False):
+                        w._pointer(box.x+box.w//2, box.y+box.h//2, down)
+
+                with (patch("piweb_launcher.ui.threading.Thread") as thread,
+                      patch("piweb_launcher.ui.time.monotonic", return_value=10) as now):
+                    w._focus = stop
+                    w._key(13)
+                    thread.call_args.kwargs["target"]()
+                    thread.assert_called_once()
+                    w._layout = Layout(960, 640, w._state)
+                    self.assertIn("service", w._layout.tabs)
+                    now.return_value += .08
+                    w._key(13, repeated=True)
+                    click(old)
+                    thread.assert_called_once()
+                    click(w._layout.hits["service"])
+                    self.assertEqual(thread.call_count, 2)
+                    thread.call_args.kwargs["target"]()
+                    w._layout = Layout(960, 640, w._state)
+                    now.return_value += .08
+                    click(w._layout.hits["service"])
+                    self.assertEqual(thread.call_count, 3)
+                    thread.call_args.kwargs["target"]()
+                    self.assertEqual([c.args[2] for c in w._handlers.on_toggle_service.call_args_list],
+                                     [False, True, False])
+
+    def test_same_direction_retry_is_dropped_not_queued(self):
+        for running in (False, True):
+            with (self.subTest(running=running), patch("piweb_launcher.ui.threading.Thread") as thread,
+                  patch("piweb_launcher.ui.time.monotonic", return_value=10) as now):
+                w = self.window(on_toggle_service=Mock())
+                w.set_service_state(running)
+                w._activate("service")
+                thread.call_args.kwargs["target"]()
+                w.set_service_state(running)  # Failure left the prior state unchanged.
+                now.return_value += .08
+                w._activate("service")
+                now.return_value += .4
+                w._drain_pending()
+                thread.assert_called_once()
+                self.assertFalse(w._state.busy)
+                w._activate("service")
+                self.assertEqual(thread.call_count, 2)
+                thread.call_args.kwargs["target"]()
+
     def test_failed_save_rolls_back_and_blocks_start(self):
         w = self.window(on_target_changed=Mock(side_effect=OSError("write failed")))
         w._invoke = Mock()
