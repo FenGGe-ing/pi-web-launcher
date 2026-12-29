@@ -222,7 +222,9 @@ class WorkbenchTests(unittest.TestCase):
     def test_environment_failure_can_be_retried_manually(self):
         self.runtime_factory.side_effect = [OSError("模拟环境不可用"), self.runtime]
         self.make_app()
-        self.app._bootstrap_guarded()
+        with patch.object(self.window, "set_service_state", wraps=self.window.set_service_state) as state:
+            self.app._bootstrap_guarded()
+        state.assert_called_once_with(False)
         self.assertIn("模拟环境不可用", self.model["error"])
         self.assertFalse(self.model["busy"])
         self.handlers.on_toggle_service("127.0.0.1", 41000, True)

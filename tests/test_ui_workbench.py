@@ -155,6 +155,12 @@ class ControllerBridgeTests(unittest.TestCase):
         self.assertFalse(w._state.error)
         self.assertEqual(w._state.versions, ("22", "2", "1", ""))
 
+    def test_recent_activity_has_one_original_timestamp_and_logs_keep_it(self):
+        w = self.window()
+        w.append_launcher_output("[09:08:07] 已检查")
+        self.assertEqual(w._state.recent[0], ("09:08:07", "已检查"))
+        self.assertEqual(w._streams["launcher"].text, "[09:08:07] 已检查")
+
     def test_effective_running_url_and_edit_are_independent(self):
         w = self.window()
         w.set_service_state(True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -24,6 +25,7 @@ from .ui_native import (
 from .ui_workbench import State
 
 VERSION_KEYS = ("node_version", "git_version", "pi_version", "web_version")
+_TIMESTAMPED_EVENT = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\] (.*)$")
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 30141
 
@@ -268,7 +270,13 @@ class ModernPiWebWindow(NativeHost):
                 stream.clipped |= pending.clipped
                 if action == "launcher":
                     for line in list(pending.rows)[-3:]:
-                        self._recent.appendleft((time.strftime("%H:%M:%S"), line))
+                        # Keep the full line in Logs. In Recent activity use
+                        # the controller timestamp in the dedicated column.
+                        stamp = _TIMESTAMPED_EVENT.match(line)
+                        if stamp:
+                            self._recent.appendleft(stamp.groups())
+                        else:
+                            self._recent.appendleft((time.strftime("%H:%M:%S"), line))
             elif action == "status":
                 self._status, self._detail, self._level = values
             elif action in ("service", "busy"):

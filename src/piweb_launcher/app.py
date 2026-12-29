@@ -223,8 +223,13 @@ class PiWebApplication:
                 detail = display_text(exc, 360)
                 if name == "检查更新":
                     self._update_result(f"更新失败 · {detail}。请检查网络和 npm 权限后重试")
-                elif name == "准备环境" and not self._install_note:
-                    self._update_result(f"检查中断 · {detail}")
+                elif name == "准备环境":
+                    # A failed preflight never submitted a start. Leave the
+                    # initial unknown state so the workbench can offer Retry.
+                    if not self._active_url and not self._uncertain:
+                        self._service()
+                    if not self._install_note:
+                        self._update_result(f"检查中断 · {detail}")
                 self._status(f"{name}失败", f"{detail}。请查看运行日志后重试", "error")
             if propagate:
                 raise

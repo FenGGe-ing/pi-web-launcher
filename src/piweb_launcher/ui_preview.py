@@ -19,7 +19,7 @@ def populate(window):
     window.set_service_state(running)
     window.set_workbench(
         active_url=url, shared=state == "shared", busy=busy, operation="检查环境" if busy else "",
-        theme=env.get("PIWEB_PREVIEW_THEME", "light"), node_version="v22.16.0",
+        theme=env.get("PIWEB_PREVIEW_THEME", "light"), node_version="24.22.1",
         git_version="2.49.0.windows.1", pi_version="0.64.0", web_version="1.8.3",
         error=error, update_summary="正在核对已安装的版本" if busy else "已检查，组件均为最新版本")
     status = ("正在检查运行环境" if busy else "服务启动失败" if error else
