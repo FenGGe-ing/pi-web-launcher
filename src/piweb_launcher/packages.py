@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import closing, suppress
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -352,7 +353,7 @@ class RegistryClient:
                 package_name,
                 error=f"registry returned HTTP {exc.code}",
             )
-        except (OSError, TimeoutError, urllib.error.URLError, ValueError) as exc:
+        except (OSError, HTTPException, ValueError) as exc:
             return RegistryResult(
                 package_name,
                 error=f"registry request failed: {exc}",
@@ -410,6 +411,7 @@ class RegistryClient:
                 )
         except (
             OSError,
+            HTTPException,
             UnicodeDecodeError,
             json.JSONDecodeError,
             TypeError,

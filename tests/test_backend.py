@@ -186,7 +186,9 @@ class BackendManagerTests(unittest.TestCase):
         self.assertEqual(options["env"]["PORT"], "30141")
         manager._reader_thread.join(timeout=1.0)  # type: ignore[union-attr]
         self.assertEqual(output, ["ready"])
-        manager.stop()
+        # A fake PID must never reach the system's process-tree terminator.
+        with mock.patch("piweb_launcher.backend._terminate_process_tree"):
+            manager.stop()
 
     def test_invalid_or_missing_runtime_does_not_spawn(self) -> None:
         popen = mock.Mock()

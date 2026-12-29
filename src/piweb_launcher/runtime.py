@@ -28,6 +28,7 @@ import zipfile
 from collections import deque
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
+from http.client import HTTPException
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, BinaryIO
@@ -182,7 +183,10 @@ def _read_response_chunk(response: Any, amount: int) -> bytes:
 
     read_once = getattr(response, "read1", None)
     reader = read_once if callable(read_once) else response.read
-    chunk = reader(amount)
+    try:
+        chunk = reader(amount)
+    except HTTPException as exc:
+        raise RuntimeDownloadError(f"下载响应读取失败：{exc}") from exc
     if not isinstance(chunk, bytes):
         raise RuntimeDownloadError("下载服务器返回了非字节数据")
     return chunk
@@ -413,13 +417,21 @@ class RuntimeManager:
         if info.node_exe is None:
             return self.install_node_for_user(status_cb)
         if info.node_managed:
-            self._check_cancelled()
+            return self._ensure_managed_node_path(info)
+        return info
+
+    def _ensure_managed_node_path(self, info: RuntimeInfo) -> RuntimeInfo:
+        # Child processes get a private PATH even if HKCU is read-only.
+        assert info.node_exe is not None
+        self._check_cancelled()
+        try:
             changed = self.ensure_user_path(
                 (info.node_exe.parent, info.npm_prefix or self.npm_global_prefix)
             )
-            if changed:
-                info = replace(info, path_changed=True)
-        return info
+        except OSError as exc:
+            warning = f"Node.js 已安装，但无法更新当前用户 PATH：{exc}"
+            return replace(info, warnings=(*info.warnings, warning))
+        return replace(info, path_changed=True) if changed else info
 
     def install_node_for_user(
         self, status_cb: Callable[[str], None] | None = None
@@ -489,19 +501,7 @@ class RuntimeManager:
         self._check_cancelled()
         prefix = self.npm_global_prefix
         prefix.mkdir(parents=True, exist_ok=True)
-        warnings = list(info.warnings)
-        path_changed = False
-        try:
-            self._check_cancelled()
-            path_changed = self.ensure_user_path((self.managed_node_root, prefix))
-        except OSError as exc:
-            warnings.append(f"Node.js 已安装，但无法更新当前用户 PATH：{exc}")
-        info = replace(
-            info,
-            npm_prefix=prefix,
-            path_changed=path_changed,
-            warnings=tuple(warnings),
-        )
+        info = self._ensure_managed_node_path(replace(info, npm_prefix=prefix))
         self._check_cancelled()
         self._remember_node(info)
         self._emit(
@@ -1539,11 +1539,14 @@ class RuntimeManager:
         if headers:
             request_headers.update(headers)
         request = urllib.request.Request(url, headers=request_headers)
-        if self._urlopen is not None:
-            response = self._urlopen(request, timeout=timeout)
-        else:
-            opener = urllib.request.build_opener(_TrustedRedirectHandler(trusted_hosts))
-            response = opener.open(request, timeout=timeout)
+        try:
+            if self._urlopen is not None:
+                response = self._urlopen(request, timeout=timeout)
+            else:
+                opener = urllib.request.build_opener(_TrustedRedirectHandler(trusted_hosts))
+                response = opener.open(request, timeout=timeout)
+        except HTTPException as exc:
+            raise RuntimeDownloadError(f"下载请求失败：{exc}") from exc
         final_url = response.geturl() if hasattr(response, "geturl") else url
         _validate_https_url(final_url, trusted_hosts)
         return response

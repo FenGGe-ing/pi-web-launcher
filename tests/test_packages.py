@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from http.client import BadStatusLine, IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -223,6 +224,25 @@ def test_registry_rejected_redirect_falls_back_to_mirror() -> None:
     result = RegistryClient(opener=opener).fetch_latest(TEST_SPEC.name)
     assert result.version == "2.1.0"
     assert len(opener.requests) == 2
+
+
+def test_registry_broken_http_falls_back_to_mirror() -> None:
+    class TruncatedResponse(_Response):
+        def read1(self, amount: int) -> bytes:
+            raise IncompleteRead(b"{")
+
+    for failure in (BadStatusLine("broken"), TruncatedResponse()):
+        opener = _Opener([
+            failure,
+            _Response(
+                b'{"version":"2.1.0"}',
+                url=f"{REGISTRY_MIRROR_BASE_URL}/%40scope%2Ftool/latest",
+            ),
+        ])
+        result = RegistryClient(opener=opener).fetch_latest(TEST_SPEC.name)
+        assert result.version == "2.1.0"
+        assert len(opener.requests) == 2
+        assert opener.requests[1][0].full_url.startswith(REGISTRY_MIRROR_BASE_URL)
 
 
 def test_registry_304_reuses_cached_version() -> None:
@@ -615,6 +635,7 @@ def load_tests(
         test_registry_uses_encoded_latest_url_and_etag,
         test_registry_falls_back_from_official_to_npmmirror,
         test_registry_rejected_redirect_falls_back_to_mirror,
+        test_registry_broken_http_falls_back_to_mirror,
         test_registry_304_reuses_cached_version,
         test_registry_rejects_untrusted_final_redirect,
         test_registry_rejects_oversized_response,
