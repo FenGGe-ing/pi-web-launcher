@@ -240,7 +240,8 @@ class BackendManagerTests(unittest.TestCase):
             (200, {"Content-Type": "text/html"}, b"<title>Pi Web</title>", False),
             (200, {"Content-Type": "text/plain"}, PIWEB_PAGE, False),
             (200, {"Content-Type": "text/html"}, b"x" * 65536 + PIWEB_PAGE, False),
-            (200, {"Content-Type": "text/html"}, b"<title>PiWeb</title>/_next/", True),
+            (200, {"Content-Type": "text/html"}, b"<title>PiWeb</title>/_next/", False),
+            (200, {"Content-Type": "text/html"}, b"<title>PiWeb</title><link href='/_next/static/style.css'>", True),
         ):
             with self.subTest(status=status, headers=headers, expected=expected):
                 self.reply = status, headers, body
@@ -251,6 +252,49 @@ class BackendManagerTests(unittest.TestCase):
                 self.assertEqual(path, "/")
                 self.assertNotIn("Cookie", sent)
                 self.assertNotIn("Authorization", sent)
+
+    def test_lookalike_html_cannot_be_reused_or_opened(self) -> None:
+        host, port = "127.0.0.1", self._serve()
+        for page in (
+            b"<title>Pi Web</title>Pi Coding Agent",
+            b'<title>Pi Web</title><meta name="description" content="Pi Web interface for the pi coding agent"/>',
+            b"<title>Pi Web</title>Example: /_next/static/app.js",
+        ):
+            self.reply = 200, {"Content-Type": "text/html"}, page
+            spawn = mock.Mock()
+            with (
+                self.subTest(page=page),
+                mock.patch.object(backend.webbrowser, "open") as browser,
+                BackendManager(self.log, popen=spawn) as manager,
+            ):
+                self.assertFalse(backend.is_piweb_ready(host, port))
+                self.assertFalse(manager.start(self.node, self.entry, host, port))
+                self.assertIn("占用", manager.last_error or "")
+                self.assertFalse(manager.existing_service)
+                self.assertFalse(manager.open_web())
+                browser.assert_not_called()
+                spawn.assert_not_called()
+
+    def test_password_entry_requires_distinct_piweb_challenge(self) -> None:
+        host, port = "127.0.0.1", self._serve()
+        # Pi Web 0.8.11 returns plain text, without an HTML title or assets.
+        for challenge, expected in (
+            ('Basic realm="Pi Web", charset="UTF-8"', True),
+            ('Basic realm="Pi Web"', False),
+            ('Basic realm="PiWeb", charset="UTF-8"', False),
+            ('Basic realm="pi web", charset="UTF-8"', False),
+            ('Basic realm="Pi  Web", charset="UTF-8"', False),
+            ('Basic realm="Pi Web", charset="ascii"', False),
+            ('Basic realm="Pi Web", charset="UTF-8", realm="Other"', False),
+        ):
+            with self.subTest(challenge=challenge):
+                self.reply = (
+                    401,
+                    {"WWW-Authenticate": challenge, "Content-Type": "text/plain;charset=UTF-8"},
+                    b"Authentication required",
+                )
+                self.assertEqual(backend.is_piweb_ready(host, port), expected)
+                self.assertNotIn("Authorization", self.requests[-1][1])
 
     def test_silent_listener_is_occupied_and_probe_is_bounded(self) -> None:
         spawn = mock.Mock()
@@ -627,6 +671,122 @@ class BackendManagerTests(unittest.TestCase):
             manager.stop()
         terminate_tree.assert_called_once_with(process, 5.0)
         self.assertIsNone(manager.process)
+
+    def test_failed_stop_keeps_owned_process_and_log_for_retry(self) -> None:
+        process = FakeProcess()
+        events: list[str] = []
+        manager = BackendManager(self.log)
+        manager._process = process
+        manager._process_on_event = lambda event: events.append(event.kind)
+        manager._log.open()
+        with (
+            mock.patch.object(backend, "_terminate_process_tree") as tree,
+            mock.patch.object(backend, "_probe_piweb", return_value=False) as probe,
+            manager,
+        ):
+            stream = manager._log._stream
+            with (
+                mock.patch.object(
+                    process, "wait", side_effect=subprocess.TimeoutExpired("node", 0.1)
+                ),
+                mock.patch.object(process, "kill", side_effect=PermissionError),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "退出"):
+                    manager.stop(timeout=0.1)
+                self.assertIs(manager.process, process)
+                self.assertFalse(stream.closed)
+                snapshot = manager.snapshot()
+                self.assertTrue(snapshot.running)
+                self.assertFalse(snapshot.ready)
+                self.assertEqual(snapshot.pid, process.pid)
+                self.assertIn("退出", snapshot.last_error or "")
+                probe.return_value = True
+                with self.assertRaisesRegex(RuntimeError, "退出"):
+                    manager.start(self.node, self.entry)
+                self.assertIs(manager.process, process)
+                self.assertNotIn("stopped", events)
+                self.assertNotIn("failed", events)
+            manager.stop()
+            self.assertEqual(
+                tree.call_args_list, [mock.call(process, 0.1)] + [mock.call(process, 5.0)] * 2
+            )
+            self.assertIsNone(manager.process)
+            self.assertIsNone(manager.last_error)
+            self.assertTrue(stream.closed)
+            self.assertEqual(events.count("stopped"), 1)
+
+    def test_stop_confirms_asynchronous_kill_before_reporting_stopped(self) -> None:
+        process = FakeProcess()
+        manager = BackendManager(self.log)
+        manager._process = process
+        observations = []
+        manager._process_on_event = lambda event: observations.append(
+            (event.kind, process.poll())
+        )
+        waits = []
+
+        def wait(timeout: float) -> int:
+            waits.append(timeout)
+            if len(waits) == 1:
+                raise subprocess.TimeoutExpired("node", timeout)
+            process.returncode = 17
+            return 17
+
+        with (
+            mock.patch.object(backend, "_terminate_process_tree"),
+            mock.patch.object(process, "wait", side_effect=wait),
+            mock.patch.object(process, "kill") as kill,
+        ):
+            manager.stop(timeout=0.1)
+        kill.assert_called_once_with()
+        self.assertEqual(observations, [("stopped", 17)])
+        self.assertIsNone(manager.process)
+
+    def test_late_exit_after_failed_close_releases_log_without_second_kill(self) -> None:
+        process = FakeProcess()
+        stopped = threading.Event()
+        events: list[str] = []
+
+        def on_event(event: BackendEvent) -> None:
+            events.append(event.kind)
+            if event.kind == "stopped":
+                stopped.set()
+
+        original_wait = process.wait
+
+        def wait(timeout: float | None = None) -> int:
+            if timeout is not None and process.poll() is None:
+                raise subprocess.TimeoutExpired("node", timeout)
+            return original_wait(timeout)
+
+        manager = BackendManager(
+            self.log, popen=mock.Mock(return_value=process), on_event=on_event
+        )
+        with (
+            mock.patch.object(backend, "_WindowsJob", side_effect=OSError),
+            mock.patch.object(backend, "_terminate_process_tree") as tree,
+            mock.patch.object(backend, "_probe_piweb", side_effect=[None, True]),
+            mock.patch.object(process, "wait", side_effect=wait),
+            mock.patch.object(process, "kill", side_effect=PermissionError),
+            manager,
+        ):
+            self.assertTrue(manager.start(self.node, self.entry))
+            stream = manager._log._stream
+            try:
+                with self.assertRaises(RuntimeError):
+                    manager.close()
+                self.assertIs(manager.process, process)
+                self.assertFalse(stream.closed)
+                self.assertFalse(stopped.is_set())
+            finally:
+                process.returncode = 17
+                process.exited.set()
+            self.assertTrue(stopped.wait(1))
+            self.assertIsNone(manager.process)
+            self.assertTrue(stream.closed)
+            self.assertNotIn("failed", events)
+        tree.assert_called_once_with(process, 5.0)
+        self.assertEqual(events.count("stopped"), 1)
 
     def test_restart_after_exit_releases_old_job_and_log(self) -> None:
         manager = BackendManager(self.log)
