@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import socket
 import sys
 import threading
 import time
@@ -44,6 +46,51 @@ REGISTRY_FAST_WAIT_SECONDS = 0.8
 REGISTRY_CACHE_TTL = timedelta(hours=6)
 SHUTDOWN_JOIN_SECONDS = 12.0
 PACKAGE_LABELS = {PI_AGENT_PACKAGE.name: "Pi", PIWEB_PACKAGE.name: "Pi Web"}
+
+
+def _port_problem(host: str, port: int) -> str:
+    """An unanswered HTTP request is not evidence that npm can replace files.
+
+    Test local bindability without listening or sending requests. Do not hold
+    a socket across npm or startup. A remote or unresolved target cannot be
+    proven idle this way and must fail closed.
+    """
+    if host.lower() == "localhost":
+        addresses = [(socket.AF_INET, ("127.0.0.1", port))]
+        if socket.has_ipv6:
+            addresses.append((socket.AF_INET6, ("::1", port)))
+    else:
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            # A slow DNS resolver must not keep an update or shutdown waiting.
+            addresses = []
+            resolved = threading.Event()
+
+            def resolve() -> None:
+                try:
+                    entries = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                    addresses.extend((family, addr) for family, _, _, _, addr in entries)
+                except (OSError, UnicodeError):
+                    pass
+                finally:
+                    resolved.set()
+
+            threading.Thread(target=resolve, name="piweb-resolve", daemon=True).start()
+            if not resolved.wait(0.5) or not addresses:
+                return "无法解析主机名，请核对地址和网络后重试"
+        else:
+            family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+            addresses = [(family, (host, port))]
+    try:
+        for family, endpoint in addresses:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                probe.bind(endpoint)
+    except OSError:
+        return "无法确认端口空闲，请停止占用该端口的服务或核对本机地址后重试"
+    return ""
 
 
 def _default_data_root(environ: Mapping[str, str]) -> Path:
@@ -102,7 +149,8 @@ class PiWebApplication:
         self._uncertain = False
         self._attempted_url = ""
         self._attempted_target: tuple[str, int] | None = None
-        self._detached_target: tuple[str, int] | None = None
+        self._shared_targets: dict[tuple[str, int], None] = {}
+        self._owned_process = None
         self._registry_generation = 0
         self._registry_note = ""
         self._install_note = ""
@@ -147,6 +195,8 @@ class PiWebApplication:
             handlers.on_theme_changed = self._on_theme_changed
         if hasattr(handlers, "on_check_updates"):
             handlers.on_check_updates = self._on_check_updates
+        if hasattr(handlers, "on_recheck"):
+            handlers.on_recheck = self._on_recheck
         self.window = window_factory(
             handlers=handlers,
             host=self.settings.host,
@@ -156,6 +206,7 @@ class PiWebApplication:
         )
         self._workbench(
             theme=self.settings.theme, active_url="", shared=False, uncertain=False,
+            can_stop_owned=False,
             busy=False, operation="", error="", update_summary="",
             node_version="", git_version="", pi_version="", web_version="",
         )
@@ -186,13 +237,34 @@ class PiWebApplication:
         self.window.set_busy(bool(operation), detail or operation or None)
         self._workbench(busy=bool(operation), operation=operation)
 
+    def _owns_current_process(self) -> bool:
+        process = self._owned_process
+        try:
+            return (
+                process is not None
+                and getattr(self.backend, "process", None) is process
+                and not getattr(self.backend, "existing_service", False)
+                and process.poll() is None
+            )
+        except OSError:
+            return False
+
     def _service(self, url: str = "", *, shared: bool = False, uncertain: bool = False) -> None:
+        if shared and self._attempted_target:
+            self._shared_targets[self._attempted_target] = None
+        if not uncertain:
+            self._owned_process = getattr(self.backend, "process", None) if url and not shared else None
         self._active_url, self._shared, self._uncertain = url, shared, uncertain
         self.window.set_service_state(bool(url))
-        self._workbench(active_url=url, shared=shared, uncertain=uncertain)
+        self._workbench(
+            active_url=url, shared=shared, uncertain=uncertain,
+            can_stop_owned=uncertain and self._owns_current_process(),
+        )
 
     @contextmanager
-    def _operation(self, name: str, *, propagate: bool = False) -> Iterator[bool]:
+    def _operation(
+        self, name: str, *, propagate: bool = False, generation: int | None = None,
+    ) -> Iterator[bool]:
         # Claim before publishing progress. A second action must never queue
         # behind a slow start/update (including between run() and bootstrap).
         current = threading.current_thread()
@@ -201,6 +273,7 @@ class PiWebApplication:
             accepted = not (
                 self._cancel.is_set()
                 or self._operation_thread is not None
+                or (generation is not None and generation != self._service_id)
                 or (bootstrap and bootstrap is not current and bootstrap.is_alive())
             )
             if accepted:
@@ -210,7 +283,7 @@ class PiWebApplication:
             return
         try:
             with self._operation_lock:
-                if not self._cancel.is_set():
+                if not self._cancel.is_set() and (generation is None or generation == self._service_id):
                     self._busy(name)
                     self._error_title = ""
                     self._workbench(error="")
@@ -276,10 +349,9 @@ class PiWebApplication:
     def _request_shutdown(self) -> None:
         # Do not wait for Node or the log viewer inside the native close
         # callback. run() always performs the full cleanup after the UI loop.
-        with self._operation_lock:
-            if not self._cancel.is_set():
-                self._cancel.set()
-                self._busy("正在退出")
+        if not self._cancel.is_set():
+            self._cancel.set()
+            self._busy("正在退出")
 
     def shutdown(self) -> None:
         self._request_shutdown()
@@ -375,7 +447,7 @@ class PiWebApplication:
             self.package_manager = None
             self.package_states = {}
             self._workbench(node_version="", git_version="", pi_version="", web_version="")
-            self._new_check("自动检查已开启" if auto_update else "自动更新已关闭，使用本地版本")
+            self._new_check("自动检查已开启" if auto_update else "自动更新已关闭")
             busy_detail = (
                 "正在并行检查运行环境和软件更新"
                 if auto_update
@@ -468,7 +540,7 @@ class PiWebApplication:
                 cache_fresh=cache_fresh,
                 registry_probe=registry_probe,
             )
-            warnings = self._apply_packages(local_states, latest_results)
+            warnings = self._apply_packages(local_states, latest_results, target=manual_target)
             if self._cancel.is_set():
                 return
 
@@ -504,6 +576,7 @@ class PiWebApplication:
 
     def _apply_packages(
         self, local_states: dict[str, PackageState], latest: Mapping[str, RegistryResult],
+        *, target: tuple[str, int] | None = None, manual: bool = False,
     ) -> list[str]:
         """Share the two-package install and verification path with manual checks."""
         manager = self.package_manager
@@ -512,7 +585,7 @@ class PiWebApplication:
         self.piweb_entry = None
         try:
             decisions = manager.plan(local_states, latest)
-            changed, warnings = self._apply_decisions(local_states, decisions)
+            changed, warnings = self._apply_decisions(local_states, decisions, target=target)
             if self._cancel.is_set():
                 return []
             web = local_states.get(PIWEB_PACKAGE.name)
@@ -544,7 +617,14 @@ class PiWebApplication:
                 warnings.append("版本缓存保存失败，请检查目录权限")
                 summary.append(warnings[-1])
                 self._record_exception("保存组件缓存", exc)
-        self._update_result("；".join(summary) or "本地组件可用，无需更改")
+        # Automatic plans may use the local versions while the registry is
+        # still pending. Only a completed manual query can claim no change.
+        if not summary:
+            checked = manual and all(
+                name in latest and latest[name].available for name in PACKAGE_LABELS
+            )
+            summary.append("本地组件可用，无需更改" if checked else "本次使用本地版本")
+        self._update_result("；".join(summary))
         return warnings
 
     def _new_check(self, note: str) -> None:
@@ -710,7 +790,7 @@ class PiWebApplication:
         snapshot = dict(local_states)
         with self._state_lock:
             generation = self._registry_generation
-            self._registry_note = "后台检查中，本次优先使用本地版本"
+            self._registry_note = "后台检查中"
 
         def finish() -> None:
             completed.wait()
@@ -876,6 +956,7 @@ class PiWebApplication:
         self,
         local_states: dict[str, PackageState],
         decisions: Mapping[str, UpdateDecision],
+        *, target: tuple[str, int] | None = None,
     ) -> tuple[list[str], list[str]]:
         if self.package_manager is None:
             raise RuntimeError("package manager is unavailable")
@@ -888,7 +969,7 @@ class PiWebApplication:
             if decision.action is UpdateAction.BLOCKED:
                 raise RuntimeError(f"{label}：{decision.message}")
             if decision.action is UpdateAction.OFFLINE:
-                warnings.append(f"{label}：无法联网检查更新，使用本地版本")
+                warnings.append(f"{label}：无法联网检查更新，本次使用本地版本")
                 continue
             if decision.action is UpdateAction.AHEAD:
                 warnings.append(decision.message)
@@ -909,6 +990,16 @@ class PiWebApplication:
                 detail,
                 "info",
             )
+            # Check immediately before *each* write. A service may have
+            # appeared during the registry query or an earlier npm install.
+            blocked = self._update_blocker(target)
+            if self._cancel.is_set():
+                return changed, warnings
+            if blocked:
+                if not all(item.complete for item in local_states.values()):
+                    raise RuntimeError(f"组件不完整，修复已暂停。{blocked}")
+                warnings.append(f"已暂停组件更新。{blocked}")
+                return changed, warnings
             # If npm raises after writing files, the old version is unverified.
             local_states[package_name] = PackageState(package_name, False)
             result = self.package_manager.install_exact(decision)
@@ -931,22 +1022,42 @@ class PiWebApplication:
             raise RuntimeError(f"{label}：{detail}")
         return changed, warnings
 
-    def _service_stopped(self) -> bool:
-        """Check both ownership and the endpoints before a manual npm operation."""
+    def _update_blocker(
+        self, target: tuple[str, int] | None = None, *, manual: bool = False,
+    ) -> str:
+        """Protect every previously shared target until it is known idle."""
+        if self._uncertain or self._active_url:
+            return "请先核对并停止服务"
+        attached = getattr(self.backend, "existing_service", False)
+        attached_target = None
         snapshot = getattr(self.backend, "snapshot", None)
         if snapshot is not None:
             current = snapshot()
-            if current.running or current.ready:
-                return False
-        elif self.backend.is_running() or self.backend.is_ready():
-            return False
-        # snapshot() intentionally stops probing after a disconnect. Another
-        # launcher may have started Pi Web in the meantime, even on our old
-        # port. Only an explicit manual check needs these extra probes.
+            if current.running or current.ready or current.existing_service:
+                return f"{current.url} 仍在运行，请先停止服务"
+            # A stale attachment may survive an external shutdown. Only a
+            # confirmed idle endpoint can unblock updates in that case.
+            if attached:
+                attached_target = (current.host, current.port)
+        elif attached or self.backend.is_running() or self.backend.is_ready():
+            return "请先停止正在运行的服务"
         with self._settings_lock:
             configured = (self.settings.active_host, self.settings.active_port)
-        targets = dict.fromkeys((self._detached_target, self._attempted_target, configured))
-        return not any(backend_api.is_piweb_ready(*target) for target in targets if target)
+        targets = dict.fromkeys((
+            *self._shared_targets, attached_target, self._attempted_target, target, configured,
+        ))
+        for endpoint in targets:
+            if endpoint is None:
+                continue
+            if self._cancel.is_set():
+                return "正在退出"
+            reason = _port_problem(*endpoint)
+            if not reason and manual and backend_api.is_piweb_ready(*endpoint):
+                reason = "Pi Web 仍在运行，请先停止服务"
+            if reason:
+                return f"{build_url(*endpoint)} · {reason}"
+            self._shared_targets.pop(endpoint, None)
+        return ""
 
     def _on_check_updates(self) -> None:
         """The UI dispatches this only after confirming the npm changes."""
@@ -967,8 +1078,11 @@ class PiWebApplication:
                 self._status("环境未就绪", "请先启动服务以重新准备 Node.js 和 Git", "error")
                 return
             # A detached external service may still be using these packages.
-            if not self._service_stopped():
-                self._status("服务仍在运行", "请先在原窗口停止服务，再检查更新", "warning")
+            blocked = self._update_blocker(manual=True)
+            if self._cancel.is_set():
+                return
+            if blocked:
+                self._status("更新已暂停", blocked, "warning")
                 return
             self._new_check("手动检查")
             self._status("正在检查组件更新", "仅更新 Pi 和 Pi Web 两个 npm 包")
@@ -983,11 +1097,14 @@ class PiWebApplication:
                 return
             # Never use old version numbers instead of a failed manual query.
             self._store_registry_results(results)
-            if not self._service_stopped():
-                self._update_result("检测到服务已启动，未应用更新")
-                self._status("更新已暂停", "请先在原窗口停止服务，再检查更新", "warning")
+            blocked = self._update_blocker(manual=True)
+            if self._cancel.is_set():
                 return
-            warnings = self._apply_packages(local, results)
+            if blocked:
+                self._update_result(f"未应用更新 · {blocked}")
+                self._status("更新已暂停", blocked, "warning")
+                return
+            warnings = self._apply_packages(local, results, manual=True)
             if self._cancel.is_set():
                 return
             if warnings:
@@ -1037,6 +1154,15 @@ class PiWebApplication:
             started = self.backend.start(
                 runtime, entry, host, port, environment, extra_args=("--no-open",),
             )
+            # Collect the full receipt before classifying the outcome. A
+            # failure here is post-submission, not a failed preflight.
+            if not isinstance(started, bool):
+                raise RuntimeError("未收到明确的启动结果")
+            if started:
+                shared = bool(getattr(self.backend, "existing_service", False))
+                actual_url = getattr(self.backend, "url", url)
+                if not actual_url or actual_url.rstrip("/") != url.rstrip("/"):
+                    raise RuntimeError("当前响应的地址与原请求不符")
         except Exception as exc:
             self._unconfirmed("启动", exc, generation)
             return False
@@ -1054,8 +1180,7 @@ class PiWebApplication:
                     reason = reason.rstrip("。") + "。请检查端口和运行日志后重试"
                 self._status("PiWeb 后端启动失败", reason, "error")
                 return False
-            shared = bool(getattr(self.backend, "existing_service", False))
-            self._service(getattr(self.backend, "url", url), shared=shared)
+            self._service(actual_url, shared=shared)
             detail = "仅连接现有服务，断开不会停止它" if shared else self._active_url
             if warnings:
                 detail += " · " + "；".join(warnings)
@@ -1078,6 +1203,16 @@ class PiWebApplication:
                 "error",
             )
 
+    def _on_recheck(self) -> None:
+        # A click from an obsolete view must never turn into a new command.
+        with self._operation_lock:
+            if not self._uncertain:
+                return
+            generation = self._service_id
+        with self._operation("核对状态", generation=generation) as accepted:
+            if accepted:
+                self._recheck(generation)
+
     def _recheck(self, generation: int) -> None:
         try:
             snapshot = getattr(self.backend, "snapshot", None)
@@ -1086,12 +1221,26 @@ class PiWebApplication:
                 running, ready = actual.running, actual.ready
                 url = actual.url
                 shared = actual.existing_service or (ready and actual.pid is None)
+                if running and not shared and url == self._attempted_url:
+                    process = getattr(self.backend, "process", None)
+                    if self._owned_process is not None and process is not self._owned_process:
+                        raise RuntimeError("后端进程身份已改变，请核对运行日志")
+                    if process is not None and process.pid == actual.pid:
+                        with self._operation_lock:
+                            if generation == self._service_id and self._owned_process is None:
+                                self._owned_process = process
             else:
                 running, ready = self.backend.is_running(), self.backend.is_ready()
                 url = getattr(self.backend, "url", self._attempted_url)
                 shared = getattr(self.backend, "existing_service", False) or not running
             if running and not ready:
                 raise RuntimeError("进程仍在运行，端口暂未响应")
+            if not ready and self._attempted_target:
+                # An attached server can be alive but too slow for the HTTP
+                # probe. Do not turn that result into permission to restart.
+                reason = _port_problem(*self._attempted_target)
+                if reason:
+                    raise RuntimeError(f"{self._attempted_url} · {reason}")
             if ready and (not url or url != self._attempted_url):
                 raise RuntimeError("当前响应的地址与原请求不符")
         except Exception as exc:
@@ -1112,23 +1261,29 @@ class PiWebApplication:
         with self._operation_lock:
             generation = self._service_id
             recheck = self._uncertain
-        if should_run and not recheck and self.piweb_entry is None:
+        if recheck and should_run:
+            self._on_recheck()
+            return
+        if not should_run and not recheck and not self._active_url:
+            return
+        if should_run and self.piweb_entry is None:
             # Retry environment preparation after a failed first launch.
             self._bootstrap(propagate=False, manual_target=(host, port))
             return
-        action = "核对状态" if recheck else "启动服务" if should_run else "停止服务"
-        with self._operation(action) as accepted:
+        action = "启动服务" if should_run else "停止服务"
+        with self._operation(action, generation=generation) as accepted:
             if not accepted or generation != self._service_id:
                 return
-            if recheck or self._uncertain:
-                self._recheck(generation)
-            elif should_run:
-                if not self._active_url:
+            if should_run:
+                if not self._active_url and not self._uncertain:
                     self._start_backend(host, port, open_browser=False)
-            elif self._active_url:
+            elif self._active_url or self._uncertain:
                 shared = self._shared
                 self._busy("断开连接" if shared else "停止服务")
                 try:
+                    check_owner = self._uncertain or self._owned_process is not None
+                    if check_owner and not self._owns_current_process():
+                        raise RuntimeError("无法确认原进程身份，未发送停止命令")
                     # BackendManager.stop clears an existing connection without
                     # terminating a process. Never use the edited target or a PID.
                     self.backend.stop()
@@ -1143,7 +1298,6 @@ class PiWebApplication:
                     self._service_id += 1
                     self._service()
                     if shared:
-                        self._detached_target = self._attempted_target
                         self._status("已断开连接", "外部服务未停止")
                     else:
                         self._status("PiWeb 已停止")
@@ -1264,9 +1418,12 @@ class PiWebApplication:
                     f"{reason}。请查看运行日志后重新启动",
                     "error",
                 )
-            else:
-                # start()/stop() provide the authoritative synchronous result.
-                # Intermediate notifications must not overwrite it or clear busy.
+            elif (
+                event.kind not in {"starting", "ready", "existing", "stopped"}
+                or threading.current_thread() is not self._operation_thread
+            ):
+                # The synchronous start/stop path already publishes these
+                # milestones. Keep warnings, errors and asynchronous events.
                 self._log(f"{event.message} {event.detail or ''}")
 
     def _record_exception(self, context: str, error: BaseException) -> None:
