@@ -84,6 +84,9 @@ class _Backend(fixtures._Backend):
 class WorkbenchTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.ready = self.enterContext(
+            patch.object(backend, "is_piweb_ready", return_value=False, create=True)
+        )
         self.settings = SettingsStore(self.root / "settings.json")
         self.manager = fixtures._PackageManager(
             self.root / "npm", local_complete=True, offline=False,
@@ -169,9 +172,9 @@ class WorkbenchTests(unittest.TestCase):
         self.assertIn("外部服务未停止", self.window.statuses[-1][1])
         self.handlers.on_open_web()
         self.assertEqual(len(self.backend.opens), 1)
-        with patch.object(backend, "is_piweb_ready", return_value=True, create=True) as ready:
-            self.app._on_check_updates()
-            ready.assert_called_once_with("localhost", 30141)
+        self.ready.return_value = True
+        self.app._on_check_updates()
+        self.ready.assert_called_once_with("localhost", 30141)
         self.assertEqual(self.manager.check_calls, 1)
         self.assertEqual(self.manager.install_calls, 0)
 
@@ -192,12 +195,11 @@ class WorkbenchTests(unittest.TestCase):
             with self.subTest(healthy=healthy):
                 self.mutex.acquire = Mock(return_value=False)
                 self.make_app()
-                with (
-                    patch.object(backend, "is_piweb_ready", return_value=healthy, create=True) as ready,
-                    patch.object(app.webbrowser, "open") as browser,
-                ):
+                self.ready.reset_mock()
+                self.ready.return_value = healthy
+                with patch.object(app.webbrowser, "open") as browser:
                     self.assertEqual(self.app.run(), 0)
-                    ready.assert_called_once_with("localhost", 30141)
+                    self.ready.assert_called_once_with("localhost", 30141)
                     if healthy:
                         browser.assert_called_once_with("http://localhost:30141", new=2)
                     else:
@@ -367,10 +369,10 @@ class WorkbenchTests(unittest.TestCase):
         self.start()
         self.stop()
         self.update_to("2.0.0")
-        with patch.object(self.backend, "snapshot", side_effect=[
-            self.backend.snapshot(), SimpleNamespace(running=False, ready=True),
-        ]):
-            self.app._on_check_updates()
+        # A detached manager reports no attachment, even when another
+        # launcher has just occupied the same address during our query.
+        self.ready.side_effect = [False, True]
+        self.app._on_check_updates()
         self.assertEqual(self.manager.install_calls, 0)
         self.assertIn("未应用", self.model["update_summary"])
         self.assertFalse(self.model["busy"])

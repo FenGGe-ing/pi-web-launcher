@@ -928,16 +928,21 @@ class PiWebApplication:
         return changed, warnings
 
     def _service_stopped(self) -> bool:
-        """Check for both a managed process and a detached external listener."""
-        if self._detached_target is not None:
-            if backend_api.is_piweb_ready(*self._detached_target):
-                return False
-            self._detached_target = None
+        """Check both ownership and the endpoints before a manual npm operation."""
         snapshot = getattr(self.backend, "snapshot", None)
         if snapshot is not None:
             current = snapshot()
-            return not current.running and not current.ready
-        return not self.backend.is_running() and not self.backend.is_ready()
+            if current.running or current.ready:
+                return False
+        elif self.backend.is_running() or self.backend.is_ready():
+            return False
+        # snapshot() intentionally stops probing after a disconnect. Another
+        # launcher may have started Pi Web in the meantime, even on our old
+        # port. Only an explicit manual check needs these extra probes.
+        with self._settings_lock:
+            configured = (self.settings.active_host, self.settings.active_port)
+        targets = dict.fromkeys((self._detached_target, self._attempted_target, configured))
+        return not any(backend_api.is_piweb_ready(*target) for target in targets if target)
 
     def _on_check_updates(self) -> None:
         """The UI dispatches this only after confirming the npm changes."""
@@ -1041,11 +1046,9 @@ class PiWebApplication:
                 self._service_id += 1
                 self._service()
                 reason = display_text(self.backend.last_error or "未能启动服务", 360)
-                self._status(
-                    "PiWeb 后端启动失败",
-                    f"{reason}。请检查端口和运行日志后重试",
-                    "error",
-                )
+                if "重试" not in reason:
+                    reason = reason.rstrip("。") + "。请检查端口和运行日志后重试"
+                self._status("PiWeb 后端启动失败", reason, "error")
                 return False
             shared = bool(getattr(self.backend, "existing_service", False))
             self._service(getattr(self.backend, "url", url), shared=shared)
