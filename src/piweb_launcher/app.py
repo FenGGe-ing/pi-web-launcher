@@ -420,57 +420,56 @@ class PiWebApplication:
             )
             return self._local_version_results(local_states)
 
-        cached_decisions = manager.plan(local_states, cached)
-        cached_install = any(
-            decision.needs_install for decision in cached_decisions.values()
-        )
-        cached_is_actionable = cached_install and all(
-            decision.action is not UpdateAction.BLOCKED
-            for decision in cached_decisions.values()
-        )
-        if auto_update and cached_is_actionable:
-            if registry_probe is not None:
-                self._schedule_late_registry_result(
-                    manager,
-                    local_states,
-                    registry_probe,
-                )
-            return cached
-
         if auto_update and cache_fresh:
             return cached
 
         if registry_probe is None:
             registry_probe = self._start_registry_probe(manager)
 
+        # An expired version can still repair a missing copy offline, but
+        # must not trigger an update of a working installation.
+        fallback = {
+            name: result
+            for name, result in cached.items()
+            if not local_states[name].complete
+            or self._registry_cache_is_fresh((name,))
+        }
         completed, holder, started = registry_probe
         wait_budget = (
-            self._registry_timeout
-            if not local_complete
-            else self._registry_fast_wait
+            self._registry_fast_wait if local_complete else self._registry_timeout
         )
-        wait_seconds = max(0.0, (started + wait_budget) - self._monotonic())
+        wait_seconds = max(0.0, started + wait_budget - self._monotonic())
+        if local_complete and any(
+            decision.needs_install
+            for decision in manager.plan(local_states, cached).values()
+        ):
+            # Keep the previous no-wait path, preferring a completed probe.
+            wait_seconds = 0.0
         if completed.wait(wait_seconds):
             results = self._probe_results(holder, local_states)
-            merged = self._merge_registry_results(results, cached)
             self._store_registry_results(results)
-            return merged
-
-        if local_complete:
+        elif local_complete:
             self._schedule_late_registry_result(
                 manager,
                 local_states,
                 registry_probe,
             )
-            return self._local_version_results(local_states)
+            return self._merge_registry_results(
+                fallback, self._local_version_results(local_states)
+            )
+        else:
+            results = self._registry_error_results(
+                local_states, "registry check timed out"
+            )
 
-        return self._merge_registry_results(
-            self._registry_error_results(
-                local_states,
-                "registry check timed out",
-            ),
-            cached,
-        )
+        merged = self._merge_registry_results(results, fallback)
+        if not auto_update:
+            # A repair query returns versions for both packages. Pin every
+            # complete package to its inspected version for this launch.
+            merged = self._merge_registry_results(
+                self._local_version_results(local_states), merged
+            )
+        return merged
 
     def _schedule_late_registry_result(
         self,

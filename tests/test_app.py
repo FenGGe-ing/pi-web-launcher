@@ -343,6 +343,35 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(manager.install_calls, 2)
             self.assertTrue(app.backend.started)  # type: ignore[attr-defined]
 
+    def test_auto_update_off_repairs_only_the_missing_package(self) -> None:
+        for missing, installed in (
+            (PIWEB_PACKAGE.name, PI_AGENT_PACKAGE.name),
+            (PI_AGENT_PACKAGE.name, PIWEB_PACKAGE.name),
+        ):
+            for offline in (False, True):
+                with (
+                    self.subTest(missing=missing, offline=offline),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    app, manager = self._application(
+                        Path(directory),
+                        settings=LauncherSettings(auto_update=False),
+                        latest_version="3.0.0",
+                        offline=offline,
+                    )
+                    manager.local[missing] = PackageState(missing, False)
+                    app.state.registry = {
+                        name: RegistryCacheEntry("2.0.0") for name in manager.local
+                    }
+                    app._bootstrap()
+
+                    self.assertEqual(manager.install_calls, 1)
+                    self.assertEqual(
+                        app.state.packages[missing], "2.0.0" if offline else "3.0.0"
+                    )
+                    self.assertEqual(app.state.packages[installed], "1.0.0")
+                    self.assertTrue(app.backend.started)
+
     def test_fresh_matching_cache_is_zero_registry_fast_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             now = datetime(2026, 8, 1, 8, 0, tzinfo=UTC)
@@ -387,6 +416,80 @@ class ApplicationTests(unittest.TestCase):
             app._bootstrap()
             self.assertEqual(manager.check_calls, 0)
             self.assertEqual(manager.install_calls, 2)
+
+    def _expired_cache_application(
+        self, root: Path
+    ) -> tuple[PiWebApplication, _PackageManager]:
+        now = datetime(2026, 8, 1, 8, 0, tzinfo=UTC)
+        app, manager = self._application(root, now=now, latest_version="3.0.0")
+        app.state.registry = {
+            name: RegistryCacheEntry(
+                "2.0.0", checked_at=(now - timedelta(days=10)).isoformat()
+            )
+            for name in manager.local
+        }
+        return app, manager
+
+    def test_completed_probe_supersedes_expired_update_before_install(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, manager = self._expired_cache_application(Path(directory))
+            completed = threading.Event()
+            completed.set()
+            app._start_registry_probe = Mock(
+                return_value=(completed, {"results": manager.latest}, time.monotonic())
+            )
+            app._bootstrap()
+
+            self.assertEqual(manager.install_calls, 2)
+            self.assertEqual(set(app.state.packages.values()), {"3.0.0"})
+            self.assertTrue(app.backend.started)
+
+    def test_expired_update_neither_delays_nor_replaces_working_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, manager = self._expired_cache_application(Path(directory))
+            pending = Mock()
+            pending.wait.return_value = False
+            app._start_registry_probe = Mock(
+                return_value=(pending, {}, time.monotonic())
+            )
+            app._schedule_late_registry_result = Mock()
+            app._bootstrap()
+
+            self.assertEqual(manager.install_calls, 0)
+            pending.wait.assert_called_once_with(0.0)
+            app._schedule_late_registry_result.assert_called_once()
+            self.assertTrue(app.backend.started)
+
+    def test_expired_cache_only_repairs_missing_packages_when_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, manager = self._expired_cache_application(Path(directory))
+            manager.local[PI_AGENT_PACKAGE.name] = PackageState(
+                PI_AGENT_PACKAGE.name, False
+            )
+            manager.latest = {
+                name: RegistryResult(name, error="offline") for name in manager.local
+            }
+            app._bootstrap()
+
+            self.assertEqual(manager.install_calls, 1)
+            self.assertEqual(app.state.packages[PI_AGENT_PACKAGE.name], "2.0.0")
+            self.assertEqual(app.state.packages[PIWEB_PACKAGE.name], "1.0.0")
+            self.assertTrue(app.backend.started)
+
+    def test_completed_probe_does_not_downgrade_a_newer_local_version(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, manager = self._expired_cache_application(Path(directory))
+            completed = threading.Event()
+            completed.set()
+            results = {name: RegistryResult(name, "0.9.0") for name in manager.local}
+            app._start_registry_probe = Mock(
+                return_value=(completed, {"results": results}, time.monotonic())
+            )
+            app._bootstrap()
+
+            self.assertEqual(manager.install_calls, 0)
+            self.assertEqual(set(app.state.packages.values()), {"1.0.0"})
+            self.assertTrue(app.backend.started)
 
     def test_invalid_fresh_cache_does_not_skip_network_for_complete_local(
         self,

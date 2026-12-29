@@ -9,6 +9,7 @@ import threading
 import unittest
 import urllib.error
 import zipfile
+from http.client import BadStatusLine, IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -288,6 +289,35 @@ class RuntimeManagerTests(unittest.TestCase):
         self.assertTrue(info.node_managed)
         self.assertIn("低于最低要求", info.warnings[0])
 
+    def test_reused_managed_node_survives_user_path_write_denial(self) -> None:
+        managed = self.root / "Local" / "Programs" / "NodeJS"
+        touch_node_toolchain(managed)
+        run, calls = node_runner()
+        state = {}
+        self.manager(state=state, run_command=run, which=lambda _: None).resolve_node()
+
+        def denied(value: str) -> None:
+            raise PermissionError("read-only PATH")
+
+        env = {"PATH": "original"}
+        manager = self.manager(
+            state=state,
+            run_command=run,
+            which=lambda _: None,
+            environ=env,
+            read_user_path=lambda: "",
+            write_user_path=denied,
+            broadcast_environment=lambda: self.fail("unexpected broadcast"),
+        )
+        info = manager.ensure_node()
+
+        self.assertTrue(info.node_managed)
+        self.assertFalse(info.path_changed)
+        self.assertIn("read-only PATH", info.warnings[0])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(env["PATH"], "original")
+        self.assertTrue(manager.environment_for(info)["PATH"].startswith(str(managed)))
+
     def test_hkcu_path_is_normalized_deduplicated_and_broadcast(self) -> None:
         written: list[str] = []
         broadcasts: list[bool] = []
@@ -449,6 +479,40 @@ class RuntimeManagerTests(unittest.TestCase):
         self.assertEqual(artifact.filename, NODE_EMERGENCY_RELEASE["filename"])
         self.assertEqual(artifact.sha256, NODE_EMERGENCY_RELEASE["sha256"])
         self.assertEqual(urls.requests, [official_index, mirror_index])
+
+    def test_broken_http_metadata_tries_mirror_then_pinned_release(self) -> None:
+        official = "https://nodejs.org/dist/index.json"
+        mirror = "https://npmmirror.com/mirrors/node/index.json"
+        response = Response(b"", mirror)
+        urls = URLMap({official: BadStatusLine("broken"), mirror: response})
+        with patch.object(response, "read", side_effect=IncompleteRead(b"[")):
+            artifact = self.manager(urlopen=urls)._resolve_node_artifact()
+
+        self.assertEqual(artifact.version, NODE_EMERGENCY_RELEASE["version"])
+        self.assertEqual(urls.requests, [official, mirror])
+        self.assertTrue(response._stream.closed)
+
+    def test_truncated_http_download_retries_verified_mirror(self) -> None:
+        official = "https://nodejs.org/dist/runtime.zip"
+        mirror = "https://npmmirror.com/mirrors/node/runtime.zip"
+        payload = b"complete artifact"
+        response = Response(payload, official)
+        urls = URLMap({official: response, mirror: Response(payload, mirror)})
+        artifact = DownloadArtifact(
+            version="24.1.0",
+            filename="runtime.zip",
+            urls=(official, mirror),
+            sha256=hashlib.sha256(payload).hexdigest(),
+            trusted_hosts=frozenset({"nodejs.org", "npmmirror.com"}),
+            kind="zip",
+        )
+        target = self.root / artifact.filename
+        with patch.object(response, "read", side_effect=[b"part", IncompleteRead(b"")]):
+            self.manager(urlopen=urls)._download_artifact(artifact, target)
+
+        self.assertEqual(target.read_bytes(), payload)
+        self.assertEqual(urls.requests, [official, mirror])
+        self.assertFalse(target.with_suffix(".zip.part").exists())
 
     def test_cancelled_metadata_does_not_open_any_source(self) -> None:
         cancel_event = threading.Event()
