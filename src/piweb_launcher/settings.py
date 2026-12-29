@@ -7,7 +7,7 @@ import json
 import os
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ class LauncherSettings:
     port: int = 30141
     use_custom_target: bool = False
     auto_update: bool = True
+    theme: str = "light"
 
     @property
     def active_host(self) -> str:
@@ -35,8 +36,10 @@ class LauncherSettings:
 
 
 def valid_host(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
     candidate = value.strip()
-    if not candidate or "://" in candidate or candidate.startswith("["):
+    if not candidate or "%" in candidate or "://" in candidate or candidate.startswith("["):
         return False
     try:
         ipaddress.ip_address(candidate)
@@ -48,6 +51,8 @@ def valid_host(value: str) -> bool:
 def valid_port(value: str | int) -> bool:
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         return False
+    if isinstance(value, str) and not re.fullmatch(r"[0-9]+", value.strip()):
+        return False
     try:
         port = int(value)
     except (TypeError, ValueError):
@@ -58,12 +63,23 @@ def valid_port(value: str | int) -> bool:
 class SettingsStore:
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.last_error: str | None = None
+        self._loaded: dict[str, object] = {}
+
+    def _read(self) -> dict[str, Any]:
+        try:
+            data = self.path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        raw: Any = json.loads(data.decode("utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError("settings.json 的内容应为 JSON 对象")
+        return raw
 
     def load(self) -> LauncherSettings:
+        self.last_error = None
         try:
-            raw: Any = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError("settings root must be an object")
+            raw = self._read()
             host_value = raw.get("host", "localhost")
             host = str(host_value).strip() if isinstance(host_value, str) else "localhost"
             if not valid_host(host):
@@ -78,25 +94,35 @@ class SettingsStore:
                 if isinstance(auto_update_value, bool)
                 else True
             )
-            return LauncherSettings(
+            theme = raw.get("theme")
+            settings = LauncherSettings(
                 host=host,
                 port=port,
                 use_custom_target=custom,
                 auto_update=auto_update,
+                theme=theme if theme in ("light", "dark") else "light",
             )
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            self._loaded = asdict(settings)
+            return settings
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            self.last_error = f"读取 settings.json 失败，已暂停保存。请修复文件或访问权限后重启。{exc}"
             return LauncherSettings()
 
     def save(self, settings: LauncherSettings) -> None:
+        if self.last_error:
+            raise ValueError(self.last_error)
         if not valid_host(settings.host) or not valid_port(settings.port):
-            raise ValueError("invalid host or port")
+            raise ValueError("请填写有效的主机名或 IP 地址和 1 至 65535 的端口")
+        if settings.theme not in ("light", "dark"):
+            raise ValueError("不支持的界面主题")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "host": settings.host,
-            "port": settings.port,
-            "use_custom_target": settings.use_custom_target,
-            "auto_update": settings.auto_update,
-        }
+        # Re-read before replacement. Preserve unrelated keys, including
+        # changes by another window since our last successful read/write.
+        payload = self._read()
+        current = asdict(settings)
+        for key, value in current.items():
+            if key not in payload or self._loaded.get(key) != value:
+                payload[key] = value
         fd, temp_name = tempfile.mkstemp(
             prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
         )
@@ -106,6 +132,7 @@ class SettingsStore:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temp_name, self.path)
+            self._loaded = current
         except BaseException:
             try:
                 os.unlink(temp_name)
