@@ -1,3 +1,3 @@
 """Fast, self-contained Windows launcher for PiWeb."""
 
-__version__ = "2.1.1"
+__version__ = "2.2.0"
