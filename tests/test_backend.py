@@ -672,6 +672,122 @@ class BackendManagerTests(unittest.TestCase):
         terminate_tree.assert_called_once_with(process, 5.0)
         self.assertIsNone(manager.process)
 
+    def test_failed_stop_keeps_owned_process_and_log_for_retry(self) -> None:
+        process = FakeProcess()
+        events: list[str] = []
+        manager = BackendManager(self.log)
+        manager._process = process
+        manager._process_on_event = lambda event: events.append(event.kind)
+        manager._log.open()
+        with (
+            mock.patch.object(backend, "_terminate_process_tree") as tree,
+            mock.patch.object(backend, "_probe_piweb", return_value=False) as probe,
+            manager,
+        ):
+            stream = manager._log._stream
+            with (
+                mock.patch.object(
+                    process, "wait", side_effect=subprocess.TimeoutExpired("node", 0.1)
+                ),
+                mock.patch.object(process, "kill", side_effect=PermissionError),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "退出"):
+                    manager.stop(timeout=0.1)
+                self.assertIs(manager.process, process)
+                self.assertFalse(stream.closed)
+                snapshot = manager.snapshot()
+                self.assertTrue(snapshot.running)
+                self.assertFalse(snapshot.ready)
+                self.assertEqual(snapshot.pid, process.pid)
+                self.assertIn("退出", snapshot.last_error or "")
+                probe.return_value = True
+                with self.assertRaisesRegex(RuntimeError, "退出"):
+                    manager.start(self.node, self.entry)
+                self.assertIs(manager.process, process)
+                self.assertNotIn("stopped", events)
+                self.assertNotIn("failed", events)
+            manager.stop()
+            self.assertEqual(
+                tree.call_args_list, [mock.call(process, 0.1)] + [mock.call(process, 5.0)] * 2
+            )
+            self.assertIsNone(manager.process)
+            self.assertIsNone(manager.last_error)
+            self.assertTrue(stream.closed)
+            self.assertEqual(events.count("stopped"), 1)
+
+    def test_stop_confirms_asynchronous_kill_before_reporting_stopped(self) -> None:
+        process = FakeProcess()
+        manager = BackendManager(self.log)
+        manager._process = process
+        observations = []
+        manager._process_on_event = lambda event: observations.append(
+            (event.kind, process.poll())
+        )
+        waits = []
+
+        def wait(timeout: float) -> int:
+            waits.append(timeout)
+            if len(waits) == 1:
+                raise subprocess.TimeoutExpired("node", timeout)
+            process.returncode = 17
+            return 17
+
+        with (
+            mock.patch.object(backend, "_terminate_process_tree"),
+            mock.patch.object(process, "wait", side_effect=wait),
+            mock.patch.object(process, "kill") as kill,
+        ):
+            manager.stop(timeout=0.1)
+        kill.assert_called_once_with()
+        self.assertEqual(observations, [("stopped", 17)])
+        self.assertIsNone(manager.process)
+
+    def test_late_exit_after_failed_close_releases_log_without_second_kill(self) -> None:
+        process = FakeProcess()
+        stopped = threading.Event()
+        events: list[str] = []
+
+        def on_event(event: BackendEvent) -> None:
+            events.append(event.kind)
+            if event.kind == "stopped":
+                stopped.set()
+
+        original_wait = process.wait
+
+        def wait(timeout: float | None = None) -> int:
+            if timeout is not None and process.poll() is None:
+                raise subprocess.TimeoutExpired("node", timeout)
+            return original_wait(timeout)
+
+        manager = BackendManager(
+            self.log, popen=mock.Mock(return_value=process), on_event=on_event
+        )
+        with (
+            mock.patch.object(backend, "_WindowsJob", side_effect=OSError),
+            mock.patch.object(backend, "_terminate_process_tree") as tree,
+            mock.patch.object(backend, "_probe_piweb", side_effect=[None, True]),
+            mock.patch.object(process, "wait", side_effect=wait),
+            mock.patch.object(process, "kill", side_effect=PermissionError),
+            manager,
+        ):
+            self.assertTrue(manager.start(self.node, self.entry))
+            stream = manager._log._stream
+            try:
+                with self.assertRaises(RuntimeError):
+                    manager.close()
+                self.assertIs(manager.process, process)
+                self.assertFalse(stream.closed)
+                self.assertFalse(stopped.is_set())
+            finally:
+                process.returncode = 17
+                process.exited.set()
+            self.assertTrue(stopped.wait(1))
+            self.assertIsNone(manager.process)
+            self.assertTrue(stream.closed)
+            self.assertNotIn("failed", events)
+        tree.assert_called_once_with(process, 5.0)
+        self.assertEqual(events.count("stopped"), 1)
+
     def test_restart_after_exit_releases_old_job_and_log(self) -> None:
         manager = BackendManager(self.log)
         old = FakeProcess()

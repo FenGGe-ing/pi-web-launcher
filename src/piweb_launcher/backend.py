@@ -485,6 +485,7 @@ class BackendManager:
         self._lifecycle_lock = threading.RLock()
         self._closed = threading.Event()
         self._process: subprocess.Popen[str] | None = None
+        self._stop_pending = False
         self._process_on_event: Callable[[BackendEvent], None] | None = None
         self._console_process: subprocess.Popen[Any] | None = None
         self._reader_thread: threading.Thread | None = None
@@ -626,6 +627,7 @@ class BackendManager:
             same_target = self._host == host and self._port == port
         if (
             current is not None
+            and not self._stop_pending
             and current.poll() is None
             and same_target
             and is_piweb_ready(host, port, timeout=self.connect_timeout)
@@ -746,16 +748,16 @@ class BackendManager:
         reader.start()
         self._emit(on_event, "starting", "正在启动 PiWeb 后端…", build_url(host, port))
 
+        # A readiness timeout can also be followed by a failed stop. Keep
+        # watching the owned handle in that case, even if stdout stays open.
+        threading.Thread(
+            target=self._watch_exit,
+            args=(process,),
+            name="piweb-backend-exit",
+            daemon=True,
+        ).start()
         if self.wait_until_ready(process=process):
             self._emit(on_event, "ready", "PiWeb 服务已就绪", build_url(host, port))
-            # Wait on the process, not stdout: a descendant can inherit the
-            # output pipe and keep it open after the server itself exits.
-            threading.Thread(
-                target=self._watch_exit,
-                args=(process,),
-                name="piweb-backend-exit",
-                daemon=True,
-            ).start()
             return True
 
         return_code = process.poll()
@@ -795,18 +797,18 @@ class BackendManager:
 
     def _watch_exit(self, process: subprocess.Popen[str]) -> None:
         returncode = process.wait()
-        if self._closed.is_set() or self.process is not process:
+        if self.process is not process:
             return  # A deliberate stop need not wait behind a new start.
-        # stop() detaches the process before terminating it. Serialize the
-        # identity check, cleanup and notification with stop/start, even if
-        # Windows recycles the PID before this thread gets the lock.
+        # A delayed exit can finish a failed stop or close. Only the original
+        # Popen object may release its job and log, even if the PID is reused.
         with self._lifecycle_lock:
-            if self._closed.is_set() or self._process is not process:
+            if self._process is not process:
                 return
-            self._stop(timeout=5.0, unexpected_exit=returncode)
+            requested = self._stop_pending or self._closed.is_set()
+            self._stop(timeout=5.0, unexpected_exit=None if requested else returncode)
 
     def stop(self, *, timeout: float = 5.0) -> None:
-        """Stop only the process tree owned by this manager."""
+        """Stop the owned tree, raising RuntimeError if exit is unconfirmed."""
 
         with self._lifecycle_lock:
             self._stop(timeout=timeout)
@@ -815,35 +817,34 @@ class BackendManager:
         failure = (
             None if unexpected_exit is None else f"PiWeb 后端已退出，代码 {unexpected_exit}"
         )
+        # The lifecycle lock serializes ownership changes. Leave the process,
+        # reader and log attached until the original handle confirms exit.
+        process = self._process
+        if process is not None:
+            try:
+                exited = _stop_owned_process(process, self._job, timeout)
+            except (OSError, subprocess.TimeoutExpired):
+                exited = False
+            if not exited:
+                message = "无法确认 PiWeb 后端已退出，请重试停止。"
+                with self._lock:
+                    self._stop_pending = True
+                    self._last_error = message
+                raise RuntimeError(message)
         with self._lock:
-            process, self._process = self._process, None
+            self._process = None
             on_event, self._process_on_event = self._process_on_event, None
             job, self._job = self._job, None
             self._existing_service = False
-            if failure is not None:
+            if failure is not None or self._stop_pending:
                 self._last_error = failure
+            self._stop_pending = False
         if process is None:
             self._log.close()
             return
 
-        if process.poll() is None:
-            if job is not None:
-                try:
-                    job.terminate()
-                except OSError:
-                    _terminate_process_tree(process, timeout)
-            else:
-                _terminate_process_tree(process, timeout)
-        try:
-            process.wait(timeout=max(0.1, timeout))
-        except (subprocess.TimeoutExpired, OSError):
-            try:
-                process.kill()
-            except OSError:
-                pass
-        finally:
-            if job is not None:
-                job.close()
+        if job is not None:
+            job.close()
         reader = self._reader_thread
         if reader is not None and reader is not threading.current_thread():
             reader.join(timeout=1.0)
@@ -1074,6 +1075,29 @@ def _validate_target(host: str, port: int) -> None:
         raise ValueError("port must be an integer") from exc
     if not 1 <= numeric_port <= 65535:
         raise ValueError("port must be between 1 and 65535")
+
+
+def _stop_owned_process(
+    process: subprocess.Popen[str], job: _WindowsJob | None, timeout: float
+) -> bool:
+    if process.poll() is not None:
+        return True
+    if job is not None:
+        try:
+            job.terminate()
+        except OSError:
+            _terminate_process_tree(process, timeout)
+    else:
+        _terminate_process_tree(process, timeout)
+    with suppress(subprocess.TimeoutExpired, OSError):
+        process.wait(timeout=max(0.1, timeout))
+    if process.poll() is None:
+        # On Windows kill() requests termination asynchronously. Wait on the
+        # same handle, never looking up a possibly recycled PID for this retry.
+        with suppress(subprocess.TimeoutExpired, OSError):
+            process.kill()
+            process.wait(timeout=max(0.1, min(timeout, 1.0)))
+    return process.poll() is not None
 
 
 def _terminate_process_tree(
