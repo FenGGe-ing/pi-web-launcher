@@ -6,10 +6,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from piweb_launcher import backend
 from piweb_launcher.backend import (
     BACKEND_CONSOLE_LOG_ENV,
     BackendEvent,
@@ -21,6 +24,9 @@ from piweb_launcher.backend import (
     _RotatingLog,
 )
 from piweb_launcher.models import RuntimeInfo
+
+
+PIWEB_PAGE = b'<title>Pi Web</title><script src="/_next/static/app.js"></script>'
 
 
 class FakeProcess:
@@ -130,11 +136,140 @@ class BackendManagerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def _serve(self, body: bytes = PIWEB_PAGE, *, host: str = "127.0.0.1") -> int:
+        self.reply = (200, {"Content-Type": "text/html; charset=utf-8"}, body)
+        self.requests = []
+
+        class Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(handler) -> None:
+                self.requests.append((handler.path, handler.headers))
+                status, headers, data = self.reply
+                handler.send_response(status)
+                for header, value in headers.items():
+                    handler.send_header(header, value)
+                handler.end_headers()
+                handler.wfile.write(data)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = Server((host, 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        return server.server_port
+
+    def test_unrelated_listener_is_not_reused_or_opened(self) -> None:
+        port = self._serve(b"<title>Other</title>/_next/static/app.js")
+        spawn = mock.Mock()
+        with (
+            mock.patch("piweb_launcher.backend.webbrowser.open") as browser,
+            mock.patch("piweb_launcher.backend._terminate_process_tree") as terminate,
+            BackendManager(self.log, popen=spawn) as manager,
+        ):
+            self.assertFalse(manager.start(self.node, self.entry, "127.0.0.1", port))
+            self.assertIn(str(port), manager.last_error or "")
+            self.assertIn("占用", manager.last_error or "")
+            self.assertFalse(manager.existing_service)
+            self.assertFalse(manager.is_ready())
+            self.assertFalse(manager.snapshot().ready)
+            self.assertFalse(manager.open_web())
+            spawn.assert_not_called()
+            browser.assert_not_called()
+        terminate.assert_not_called()
+        self.assertTrue(backend.is_tcp_ready("127.0.0.1", port))
+
+    def test_reused_piweb_is_rechecked_and_detached_on_stop(self) -> None:
+        port = self._serve()
+        with (
+            mock.patch("piweb_launcher.backend.webbrowser.open") as browser,
+            BackendManager(self.log) as manager,
+        ):
+            self.assertTrue(manager.start(self.node, self.entry, "0.0.0.0", port))
+            self.assertTrue(manager.existing_service)
+            self.assertTrue(manager.snapshot().ready)
+            self.assertTrue(manager.open_web())
+            self.reply = (200, {"Content-Type": "text/html"}, b"unrelated")
+            self.assertFalse(manager.is_ready())
+            self.assertFalse(manager.open_web())
+            manager.stop()
+            self.reply = (200, {"Content-Type": "text/html"}, PIWEB_PAGE)
+            self.assertFalse(manager.snapshot().ready)
+            self.assertFalse(manager.is_ready())
+            self.assertFalse(manager.open_web())
+            browser.assert_called_once_with(f"http://127.0.0.1:{port}", new=2)
+        self.assertTrue(backend.is_piweb_ready("127.0.0.1", port))
+
+    @unittest.skipUnless(socket.has_ipv6, "IPv6 is unavailable")
+    def test_probe_ipv6_bind_all_uses_loopback_and_bracketed_host(self) -> None:
+        try:
+            port = self._serve(host="::1")
+        except OSError as exc:
+            self.skipTest(f"IPv6 loopback not configured: {exc}")
+        self.assertTrue(backend.is_piweb_ready("::", port))
+        self.assertEqual(self.requests[0][1]["Host"], f"[::1]:{port}")
+
+    def test_detach_during_probe_does_not_open_a_stale_address(self) -> None:
+        manager = BackendManager(self.log)
+        with mock.patch.object(backend, "_probe_piweb", return_value=True):
+            self.assertTrue(manager.start(self.node, self.entry))
+
+        def detach(*args: object, **kwargs: object) -> bool:
+            manager.stop()
+            return True
+
+        with (
+            mock.patch.object(backend, "_probe_piweb", side_effect=detach),
+            mock.patch("piweb_launcher.backend.webbrowser.open") as browser,
+            manager,
+        ):
+            self.assertFalse(manager.open_web())
+            browser.assert_not_called()
+
+    def test_probe_limits_identity_to_root_without_redirects_or_credentials(self) -> None:
+        host, port = "127.0.0.1", self._serve()
+        for status, headers, body, expected in (
+            (302, {"Location": f"http://{host}:{port}/other"}, PIWEB_PAGE, False),
+            (401, {"WWW-Authenticate": 'Basic realm="Other"'}, b"", False),
+            (401, {"WWW-Authenticate": 'Basic realm="Pi Web", charset="UTF-8"'}, b"", True),
+            (200, {"Content-Type": "text/html"}, b"<title>Pi Web</title>", False),
+            (200, {"Content-Type": "text/plain"}, PIWEB_PAGE, False),
+            (200, {"Content-Type": "text/html"}, b"x" * 65536 + PIWEB_PAGE, False),
+            (200, {"Content-Type": "text/html"}, b"<title>PiWeb</title>/_next/", True),
+        ):
+            with self.subTest(status=status, headers=headers, expected=expected):
+                self.reply = status, headers, body
+                previous = len(self.requests)
+                self.assertEqual(backend.is_piweb_ready(host, port), expected)
+                self.assertEqual(len(self.requests), previous + 1)
+                path, sent = self.requests[-1]
+                self.assertEqual(path, "/")
+                self.assertNotIn("Cookie", sent)
+                self.assertNotIn("Authorization", sent)
+
+    def test_silent_listener_is_occupied_and_probe_is_bounded(self) -> None:
+        spawn = mock.Mock()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with BackendManager(self.log, popen=spawn, connect_timeout=0.05) as manager:
+                started = time.monotonic()
+                self.assertFalse(manager.start(self.node, self.entry, "127.0.0.1", port))
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertIn("占用", manager.last_error or "")
+                spawn.assert_not_called()
+
     def test_existing_listener_is_reused_and_never_owned(self) -> None:
         popen = mock.Mock()
         manager = BackendManager(self.log, popen=popen)
         with mock.patch(
-            "piweb_launcher.backend.is_tcp_ready",
+            "piweb_launcher.backend._probe_piweb",
             return_value=True,
         ):
             result = manager.start(
@@ -150,7 +285,7 @@ class BackendManagerTests(unittest.TestCase):
         manager.stop()
         self.assertFalse(manager.existing_service)
 
-    def test_start_uses_shell_false_and_waits_for_tcp(self) -> None:
+    def test_start_uses_shell_false_and_waits_for_piweb(self) -> None:
         process = FakeProcess(output="ready\n")
         popen = mock.Mock(return_value=process)
         output: list[str] = []
@@ -163,13 +298,14 @@ class BackendManagerTests(unittest.TestCase):
         )
         with (
             mock.patch(
-                "piweb_launcher.backend.is_tcp_ready",
-                side_effect=[False, True],
+                "piweb_launcher.backend._probe_piweb",
+                side_effect=[None, False, True],
             ),
             mock.patch(
                 "piweb_launcher.backend._WindowsJob",
                 side_effect=OSError("test job unavailable"),
             ),
+            mock.patch("piweb_launcher.backend._terminate_process_tree"),
         ):
             self.assertTrue(
                 manager.start(
@@ -211,7 +347,7 @@ class BackendManagerTests(unittest.TestCase):
         popen = mock.Mock(side_effect=OSError("should not spawn"))
         manager = BackendManager(self.log, popen=popen)
         manager.close()
-        with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=False):
+        with mock.patch("piweb_launcher.backend._probe_piweb", return_value=None):
             self.assertFalse(manager.start(self.node, self.entry))
         popen.assert_not_called()
 
@@ -219,41 +355,50 @@ class BackendManagerTests(unittest.TestCase):
         process = FakeProcess()
         process.returncode = 1
         manager = BackendManager(self.log)
-        with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=True):
+        with mock.patch("piweb_launcher.backend._probe_piweb", return_value=True):
             self.assertFalse(manager.wait_until_ready(process=process))
 
-    def test_process_exit_during_tcp_probe_is_not_ready(self) -> None:
+    def test_process_exit_during_piweb_probe_is_not_ready(self) -> None:
         process = FakeProcess()
 
         def connect(*args: object, **kwargs: object) -> bool:
             process.returncode = 17
             return True
 
-        with mock.patch("piweb_launcher.backend.is_tcp_ready", side_effect=connect):
+        with mock.patch("piweb_launcher.backend._probe_piweb", side_effect=connect):
             self.assertFalse(BackendManager(self.log).wait_until_ready(process=process))
 
     def test_stop_allows_restart(self) -> None:
         manager = BackendManager(self.log)
-        with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=True):
+        with mock.patch("piweb_launcher.backend._probe_piweb", return_value=True):
             self.assertTrue(manager.start(self.node, self.entry))
             manager.stop()
             self.assertTrue(manager.start(self.node, self.entry))
         manager.close()
 
-    def test_real_process_stops_restarts_and_closes(self) -> None:
+    def _server_process_target(self) -> tuple[Path, int]:
         entry = self.root / "test_server.py"
         entry.write_text(
-            "import socket, sys, time\n"
-            "listener = socket.socket()\n"
-            "listener.bind((sys.argv[2], int(sys.argv[4])))\n"
-            "listener.listen()\n"
-            "print('ready', flush=True)\n"
-            "time.sleep(60)\n",
+            "import os, sys\n"
+            "from http.server import HTTPServer, BaseHTTPRequestHandler\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Type', 'text/html')\n"
+            "        self.end_headers()\n"
+            f"        self.wfile.write({PIWEB_PAGE!r})\n"
+            "with HTTPServer((sys.argv[2], int(sys.argv[4])), Handler) as server:\n"
+            "    server.timeout = 0.02\n"
+            "    while not os.path.exists('exit.now'): server.handle_request()\n"
+            "sys.exit(17)\n",
             encoding="utf-8",
         )
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
-            port = reservation.getsockname()[1]
+            return entry, reservation.getsockname()[1]
+
+    def test_real_process_stops_restarts_and_closes(self) -> None:
+        entry, port = self._server_process_target()
         manager = BackendManager(self.log, readiness_timeout=5)
         try:
             self.assertTrue(manager.start(sys.executable, entry, "127.0.0.1", port))
@@ -273,19 +418,7 @@ class BackendManagerTests(unittest.TestCase):
             manager.close()
 
     def test_real_exit_after_ready_reports_failure_and_releases_resources(self) -> None:
-        entry = self.root / "exit_server.py"
-        entry.write_text(
-            "import os, socket, sys, time\n"
-            "listener = socket.socket()\n"
-            "listener.bind((sys.argv[2], int(sys.argv[4])))\n"
-            "listener.listen()\n"
-            "while not os.path.exists('exit.now'): time.sleep(0.01)\n"
-            "sys.exit(17)\n",
-            encoding="utf-8",
-        )
-        with socket.socket() as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            port = reservation.getsockname()[1]
+        entry, port = self._server_process_target()
         failed = threading.Event()
         events: list[str] = []
 
@@ -339,7 +472,7 @@ class BackendManagerTests(unittest.TestCase):
             self.log, popen=spawn, on_event=on_event, on_output=output.append
         )
         with (
-            mock.patch("piweb_launcher.backend.is_tcp_ready", side_effect=[False, True]),
+            mock.patch("piweb_launcher.backend._probe_piweb", side_effect=[None, True]),
             mock.patch("piweb_launcher.backend._WindowsJob") as job,
             mock.patch("piweb_launcher.backend._terminate_process_tree"),
             manager,
@@ -372,8 +505,8 @@ class BackendManagerTests(unittest.TestCase):
         manager = BackendManager(self.log, popen=mock.Mock(side_effect=[old, new]))
         with (
             mock.patch(
-                "piweb_launcher.backend.is_tcp_ready",
-                side_effect=[False, True, False, True],
+                "piweb_launcher.backend._probe_piweb",
+                side_effect=[None, True, None, True],
             ),
             mock.patch("piweb_launcher.backend._WindowsJob"),
             mock.patch("piweb_launcher.backend._terminate_process_tree"),
@@ -416,8 +549,8 @@ class BackendManagerTests(unittest.TestCase):
         )
         with (
             mock.patch(
-                "piweb_launcher.backend.is_tcp_ready",
-                side_effect=[False, True, False, True],
+                "piweb_launcher.backend._probe_piweb",
+                side_effect=[None, True, None, True],
             ),
             mock.patch("piweb_launcher.backend._WindowsJob"),
             mock.patch("piweb_launcher.backend._terminate_process_tree"),
@@ -460,7 +593,7 @@ class BackendManagerTests(unittest.TestCase):
                 errors.append(exc)
 
         with (
-            mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=False),
+            mock.patch("piweb_launcher.backend._probe_piweb", return_value=None),
             mock.patch("piweb_launcher.backend._WindowsJob", side_effect=OSError),
             mock.patch("piweb_launcher.backend._terminate_process_tree") as cleanup,
         ):
@@ -505,7 +638,7 @@ class BackendManagerTests(unittest.TestCase):
         manager._log.open()
         old_stream = manager._log._stream
         try:
-            with mock.patch("piweb_launcher.backend.is_tcp_ready", return_value=True):
+            with mock.patch("piweb_launcher.backend._probe_piweb", return_value=True):
                 self.assertTrue(manager.start(self.node, self.entry))
             self.assertTrue(old_stream.closed)
             job.close.assert_called_once()
