@@ -6,6 +6,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
@@ -273,6 +274,128 @@ class ControllerSafetyTests(unittest.TestCase):
         self.assertEqual(self.service.stop.call_count, 2)
         self.service.start.assert_called_once()
 
+    def test_explicit_open_rechecks_owned_child_once_and_ignores_next_target(self):
+        self._unresponsive_child()
+        self.actions.on_target_changed("127.0.0.1", 42002, True)
+        self.service.is_ready.return_value = True
+        original = self.service.snapshot
+
+        def during_probe():
+            self.actions.on_open_web()  # A second click must not queue.
+            return original()
+
+        self.service.snapshot = Mock(side_effect=during_probe)
+        with patch.object(app.webbrowser, "open", return_value=True) as browser:
+            self.actions.on_open_web()
+            browser.assert_called_once_with("http://localhost:30141", new=2)
+        self.service.snapshot.assert_called_once()
+        self.assertEqual(self.service.opens, ["http://localhost:30141"])  # Initial auto-open.
+        self.assertFalse(self.model["uncertain"])
+        self.assertEqual(self.model["active_url"], "http://localhost:30141")
+        self.assertEqual(self.settings.load().active_port, 42002)
+        self.service.start.assert_called_once()
+        self.assertEqual(self.packages.check_calls, 0)
+
+    def test_ordinary_recheck_never_opens_even_after_owned_recovery(self):
+        self._unresponsive_child()
+        with patch.object(app.webbrowser, "open") as browser:
+            self.actions.on_open_web()  # Still unresponsive.
+            self.assertTrue(self.model["uncertain"])
+            self.service.is_ready.return_value = True
+            self.actions.on_recheck()
+            browser.assert_not_called()
+        self.assertFalse(self.model["uncertain"])
+        self.assertEqual(self.service.opens, ["http://localhost:30141"])
+        self.service.start.assert_called_once()
+
+    def test_recovery_rejects_a_different_receipt_or_replaced_process(self):
+        self._unresponsive_child()
+        self.service.is_ready.return_value = True
+        ready = self.service.snapshot()
+        with patch.object(app.webbrowser, "open") as browser:
+            for fields in (
+                dict(existing_service=True, pid=None), dict(pid=2), dict(running=False),
+                dict(port=42002), dict(url="http://127.0.0.1:42002"),
+            ):
+                with self.subTest(fields=fields):
+                    self.service.snapshot = Mock(return_value=replace(ready, **fields))
+                    self.actions.on_open_web()
+                    self.service.snapshot.assert_called_once()
+                    self.assertTrue(self.model["uncertain"])
+                    self.assertFalse(self.model["active_url"])
+
+            with patch.object(self.service, "target", ("127.0.0.1", 42002)):
+                self.service.snapshot.reset_mock()
+                self.actions.on_open_web()
+                self.service.snapshot.assert_not_called()
+
+            def same_pid():
+                self.service.process = SimpleNamespace(pid=ready.pid, poll=lambda: None)
+                return ready
+
+            self.service.snapshot = Mock(side_effect=same_pid)
+            self.actions.on_open_web()
+            browser.assert_not_called()
+        self.assertTrue(self.model["uncertain"])
+        self.assertFalse(self.model["can_stop_owned"])
+        self.assertEqual(self.service.opens, ["http://localhost:30141"])
+        self.service.start.assert_called_once()
+
+    def test_recovery_discards_ready_reply_after_failure(self):
+        self._unresponsive_child()
+        self.service.is_ready.return_value = True
+        ready = self.service.snapshot()
+
+        def changed():
+            self.service.on_event(BackendEvent("failed", "退出 29"))
+            return ready
+
+        self.service.snapshot = Mock(side_effect=changed)
+        with patch.object(app.webbrowser, "open") as browser:
+            self.actions.on_open_web()
+            self.assertIn("退出 29", self.model["error"])
+            self.assertFalse(self.model["active_url"])
+            browser.assert_not_called()
+        self.assertEqual(self.service.opens, ["http://localhost:30141"])
+        self.service.start.assert_called_once()
+
+    def test_change_after_recheck_cannot_authorize_current_or_later_open(self):
+        self._unresponsive_child()
+        self.service.is_ready.return_value = True
+        recheck = self.app._recheck
+
+        def moved(generation):
+            verified = recheck(generation)
+            self.service.target = ("127.0.0.1", 42002)
+            return verified
+
+        with patch.object(app.webbrowser, "open") as browser:
+            with patch.object(self.app, "_recheck", side_effect=moved):
+                self.actions.on_open_web()
+            self.actions.on_open_web()
+            browser.assert_not_called()
+        self.assertTrue(self.model["uncertain"])
+        self.assertFalse(self.model["active_url"])
+        self.assertEqual(self.service.opens, ["http://localhost:30141"])
+
+    def test_recovery_discards_ready_reply_after_exit(self):
+        self._unresponsive_child()
+        self.service.is_ready.return_value = True
+        ready = self.service.snapshot()
+
+        def closing():
+            self.actions.on_exit()
+            return ready
+
+        self.service.snapshot = Mock(side_effect=closing)
+        with patch.object(app.webbrowser, "open") as browser:
+            self.actions.on_open_web()
+            self.assertTrue(self.app._cancel.is_set())
+            self.assertFalse(self.model["active_url"])
+            browser.assert_not_called()
+        self.assertEqual(self.service.opens, ["http://localhost:30141"])
+        self.service.start.assert_called_once()
+
     def test_uncertain_stop_rejects_replaced_handle_even_with_the_same_pid(self):
         self._unresponsive_child()
         self.service.process = SimpleNamespace(pid=1, poll=lambda: None)
@@ -290,6 +413,12 @@ class ControllerSafetyTests(unittest.TestCase):
         self.actions.on_open_web()
         self.actions.on_recheck()
         self.assertFalse(self.model["can_stop_owned"])
+        self.service.is_ready.return_value = True
+        with patch.object(app.webbrowser, "open") as browser:
+            self.actions.on_open_web()
+            browser.assert_not_called()
+        self.assertTrue(self.model["uncertain"])
+        self.assertEqual(self.service.opens, ["http://localhost:30141"])
         self.actions.on_toggle_service("", 0, False)
         self.service.stop.assert_not_called()
         self.service.start.assert_called_once()

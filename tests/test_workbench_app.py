@@ -601,11 +601,18 @@ class WorkbenchTests(unittest.TestCase):
         self.settings.path.write_bytes(damaged)
         self.make_app()
         self.assertIn("修复", self.model["error"])
+        original = self.window.statuses[-1]
+        self.handlers.on_open_web()
+        self.assertEqual(self.window.statuses[-1], original)
+        self.assertIn("settings.json", self.model["error"])
+        self.assertFalse(self.backend.opens)
         with self.assertRaises(ValueError):
             self.handlers.on_auto_update_changed(False)
         with self.assertRaises(ValueError):
             self.app._on_theme_changed("dark")
         self.handlers.on_toggle_service("localhost", 30141, True)
+        self.assertEqual(self.window.statuses[-1], original)
+        self.assertIn("修复", self.model["error"])
         self.assertEqual(self.app.run(), 0)
         self.assertEqual(self.settings.path.read_bytes(), damaged)
         self.runtime_factory.assert_not_called()
