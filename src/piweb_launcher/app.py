@@ -283,6 +283,11 @@ class PiWebApplication:
                 or (generation is not None and generation != self._service_id)
                 or (bootstrap and bootstrap is not current and bootstrap.is_alive())
             )
+            if accepted and self._settings_error:
+                # Invalid settings disable service actions. Keep the repair
+                # instructions instead of clearing them for a busy/stopped hint.
+                self._status("无法读取设置", self._settings_error, "error")
+                accepted = False
             if accepted:
                 self._operation_thread = current
         if not accepted:
@@ -449,9 +454,6 @@ class PiWebApplication:
     ) -> None:
         with self._operation("准备环境", propagate=propagate) as accepted:
             if not accepted or self._active_url or self._uncertain:
-                return
-            if self._settings_error:
-                self._status("无法读取设置", self._settings_error, "error")
                 return
             with self._settings_lock:
                 auto_update = bool(self.settings.auto_update)
@@ -1078,9 +1080,6 @@ class PiWebApplication:
         with self._operation("检查更新") as accepted:
             if not accepted:
                 return
-            if self._settings_error:
-                self._status("无法读取设置", self._settings_error, "error")
-                return
             if self._uncertain:
                 self._status("服务状态待确认", "请先重新核对，再检查更新", "error")
                 return
@@ -1202,8 +1201,8 @@ class PiWebApplication:
                 "正在复用已有服务" if shared else "PiWeb 已就绪", detail,
                 "warning" if warnings else "success",
             )
-        if open_browser and not self._cancel.is_set() and generation == self._service_id:
-            self._open_browser()
+        if open_browser:
+            self._open_browser(generation)
         return True
 
     def _unconfirmed(self, operation: str, error: Exception, generation: int) -> None:
@@ -1227,18 +1226,26 @@ class PiWebApplication:
             if accepted:
                 self._recheck(generation)
 
-    def _recheck(self, generation: int) -> None:
+    def _recheck(self, generation: int) -> backend_api.BackendSnapshot | None:
+        actual = None
         try:
             snapshot = getattr(self.backend, "snapshot", None)
             if snapshot is not None:
+                owner = self._owned_process
+                if owner is not None and self.backend.url != self._attempted_url:
+                    raise RuntimeError("当前响应的地址与原请求不符")
                 actual = snapshot()
                 running, ready = actual.running, actual.ready
                 url = actual.url
                 shared = actual.existing_service or (ready and actual.pid is None)
-                if running and not shared and url == self._attempted_url:
+                if owner is not None and (running or ready) and (
+                    not running or shared or not self._owns_current_process()
+                    or owner.pid != actual.pid
+                    or self._attempted_target != (actual.host, actual.port)
+                ):
+                    raise RuntimeError("后端进程身份已改变，请查看 launcher.log")
+                if owner is None and running and not shared and url == self._attempted_url:
                     process = getattr(self.backend, "process", None)
-                    if self._owned_process is not None and process is not self._owned_process:
-                        raise RuntimeError("后端进程身份已改变，请查看 launcher.log")
                     if process is not None and process.pid == actual.pid:
                         with self._operation_lock:
                             if generation == self._service_id and self._owned_process is None:
@@ -1259,17 +1266,18 @@ class PiWebApplication:
                 raise RuntimeError("当前响应的地址与原请求不符")
         except Exception as exc:
             self._unconfirmed("核对", exc, generation)
-            return
+            return None
         with self._operation_lock:
             if self._cancel.is_set() or generation != self._service_id:
-                return
+                return None
             if ready:
                 self._service(url, shared=shared)
                 self._status("正在复用已有服务" if shared else "PiWeb 已就绪", url, "success")
-            else:
-                self._service_id += 1
-                self._service()
-                self._status("已核对，服务未运行", "可以手动启动")
+                return actual
+            self._service_id += 1
+            self._service()
+            self._status("已核对，服务未运行", "可以手动启动")
+            return None
 
     def _on_toggle_service(self, host: str, port: int, should_run: bool) -> None:
         with self._operation_lock:
@@ -1353,12 +1361,27 @@ class PiWebApplication:
             raise ValueError("请填写有效的主机名或 IP 地址和 1 至 65535 的端口")
         self._save_settings(host=host.strip(), port=int(port), use_custom_target=bool(use_custom))
 
-    def _open_browser(self) -> bool:
-        generation = self._service_id
-        if self._cancel.is_set() or not self._active_url:
+    def _open_browser(
+        self, generation: int, *, recovered: backend_api.BackendSnapshot | None = None,
+    ) -> bool:
+        if self._cancel.is_set() or generation != self._service_id or not self._active_url:
             return False
         try:
-            if not self.backend.open_web():
+            if recovered is None:
+                opened = self.backend.open_web()
+            else:
+                # The explicit recovery click already obtained a fresh HTTP
+                # snapshot. Never re-resolve a possibly different service.
+                if (
+                    recovered.url != self._active_url or recovered.url != self.backend.url
+                    or not self._owns_current_process()
+                ):
+                    self._unconfirmed("核对", RuntimeError("后端进程或地址已改变"), generation)
+                    return False
+                if generation != self._service_id or self._cancel.is_set():
+                    return False
+                opened = webbrowser.open(recovered.url, new=2)
+            if not opened:
                 if self._cancel.is_set():
                     return False
                 raise OSError("浏览器未响应")
@@ -1373,23 +1396,29 @@ class PiWebApplication:
             return False
 
     def _on_open_web(self) -> None:
-        with self._operation("打开网页") as accepted:
+        generation = self._service_id
+        with self._operation("打开网页", generation=generation) as accepted:
             if not accepted:
                 return
+            recovered = None
             if self._uncertain:
-                self._status("服务状态待确认", "请先重新核对", "error")
-                return
+                owner = self._owned_process
+                if owner is None:
+                    self._status("服务状态待确认", "请先重新核对", "error")
+                    return
+                recovered = self._recheck(generation)
+                if recovered is None or owner is not self._owned_process:
+                    return
             if not self._active_url:
                 self._status("PiWeb 尚未运行", "请先启动服务", "warning")
                 return
-            generation = self._service_id
             try:
-                ready = self.backend.is_ready()
+                ready = recovered.ready if recovered is not None else self.backend.is_ready()
             except Exception as exc:
                 self._unconfirmed("连接", exc, generation)
                 return
             if ready and self._active_url and not self._cancel.is_set():
-                if self._open_browser():
+                if self._open_browser(generation, recovered=recovered):
                     with self._operation_lock:
                         if not self._cancel.is_set() and generation == self._service_id:
                             self._status(
