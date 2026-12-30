@@ -30,7 +30,7 @@ UI_SCALE = 0.93
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 30141
 _SERVICE_CALLBACKS = frozenset({"on_toggle_service", "on_open_web", "on_recheck"})
-_SERVICE_FIELDS = frozenset({"active_url", "shared", "uncertain", "can_stop_owned"})
+_SERVICE_FIELDS = frozenset({"active_url", "pending_url", "shared", "uncertain", "can_stop_owned"})
 
 
 def _display_url(host: str, port: int) -> str:
@@ -605,6 +605,8 @@ class ModernPiWebWindow:
     _can_stop_owned = False
     _shared = False
     _active_url = ""
+    _pending_url = ""
+    _before_validation: tuple[str, str, str] | None = None
     _posted_service_revision = _applied_service_revision = 0
 
     _base_hits = {
@@ -1113,16 +1115,12 @@ class ModernPiWebWindow:
 
             if self._service_running:
                 primary_text = "已开启"
-                address = self._access_url().split("://", 1)[-1].rstrip("/")
-                service_text = f"PiWeb 后台服务: {address}"
+                service_text = f"PiWeb 后台服务: {self._card_address()}"
                 detail_text = self._detail or "服务正在运行"
             else:
                 primary_text = self._status or "未开启"
                 service_text = self._detail or "PiWeb 后台服务尚未启动"
-                detail_text = (
-                    f"目标地址: "
-                    f"{self._effective_host()}:{self._effective_port()}"
-                )
+                detail_text = f"目标地址: {self._card_address()}"
 
             self._draw_text(
                 hdc,
@@ -1694,12 +1692,12 @@ class ModernPiWebWindow:
         host = self._read_text(self._host_edit).strip()
         port = self._read_text(self._port_edit).strip()
         if not valid_host(host):
-            self.set_status("地址无效", "请输入 IP 地址或有效的主机名", "error")
+            self._post("validation", "地址无效", "请输入 IP 地址或有效的主机名", "error")
             if self._host_edit:
                 _api().user32.SetFocus(self._host_edit)
             return None
         if not valid_port(port):
-            self.set_status("端口无效", "端口范围应为 1–65535", "error")
+            self._post("validation", "端口无效", "端口范围应为 1–65535", "error")
             if self._port_edit:
                 _api().user32.SetFocus(self._port_edit)
             return None
@@ -1762,13 +1760,20 @@ class ModernPiWebWindow:
         target = (host.strip(), int(port), bool(custom))
         if not valid_host(target[0]) or not valid_port(target[1]):
             return False
-        if not force and target == self._last_notified_target:
-            return True
-        if not self._call_handler("on_target_changed", *target):
-            return False
-        self._target_host, self._target_port, self._use_custom_target = target
-        self._last_notified_target = target
+        if force or target != self._last_notified_target:
+            if not self._call_handler("on_target_changed", *target):
+                return False
+            self._target_host, self._target_port, self._use_custom_target = target
+            self._last_notified_target = target
+        self._clear_validation()
         return True
+
+    def _clear_validation(self) -> None:
+        if self._before_validation is not None and not self._closing:
+            self._status, self._detail, self._level = self._before_validation
+            self._before_validation = None
+            self._sync_indicator_animation()
+            self._invalidate()
 
     def _handler(self, name: str) -> Callable[..., Any] | None:
         if self._preview:
@@ -1890,7 +1895,17 @@ class ModernPiWebWindow:
             if self._pressed in ("service", "web"):
                 self._pressed = None
         for action, values in batch:
-            if action == "status":
+            # A legacy service(False) hint is valid only for its immediately
+            # following workbench delta, even across separate message drains.
+            if action != "workbench" and not self._uncertain:
+                self._pending_url = ""
+            if action in ("status", "validation"):
+                # Only a local input error can be dismissed by a valid edit.
+                # New controller statuses, including save failures, supersede it.
+                if action == "status":
+                    self._before_validation = None
+                elif self._before_validation is None:
+                    self._before_validation = self._status, self._detail, self._level
                 self._status, self._detail, self._level = values
             elif action == "detail" and self._service_running and self._level not in ("warning", "error"):
                 self._detail = values[0]
@@ -1898,7 +1913,12 @@ class ModernPiWebWindow:
                 self._service_running = bool(values[0])
                 self._service_state_known = True
                 self._can_stop_owned = False
-                if not self._service_running:
+                if self._service_running:
+                    self._pending_url = ""
+                else:
+                    # Older controllers clear the active URL just before
+                    # sending the uncertain flag. Keep only a display hint.
+                    self._pending_url = self._active_url or self._pending_url
                     self._active_url, self._shared = "", False
                 if values[1] is not None:
                     self._detail = str(values[1])
@@ -1912,11 +1932,13 @@ class ModernPiWebWindow:
                 self._active_url = delta.get("active_url", self._active_url)
                 self._shared = bool(delta.get("shared", self._shared))
                 self._uncertain = bool(delta.get("uncertain", self._uncertain))
+                self._pending_url = delta.get("pending_url", self._pending_url) if self._uncertain else ""
                 self._can_stop_owned = (self._uncertain and not self._shared and
                                         bool(delta.get("can_stop_owned", self._can_stop_owned)))
             elif action == "done":
                 self._inflight.discard(values[0])
             elif action == "target":
+                self._clear_validation()
                 self._target_host = str(values[0])
                 self._target_port = int(values[1])
                 self._use_custom_target = bool(values[2])
@@ -1977,7 +1999,14 @@ class ModernPiWebWindow:
     def _access_url(self) -> str:
         if self._service_running and self._active_url:
             return self._active_url.rstrip("/") + "/"
+        if self._uncertain and self._pending_url:
+            return self._pending_url.rstrip("/") + "/"
         return _display_url(self._effective_host(), self._effective_port())
+
+    def _card_address(self) -> str:
+        if self._service_running or self._uncertain:
+            return self._access_url().split("://", 1)[-1].rstrip("/")
+        return f"{self._effective_host()}:{self._effective_port()}"
 
     def _effective_port(self) -> int:
         if not self._use_custom_target:

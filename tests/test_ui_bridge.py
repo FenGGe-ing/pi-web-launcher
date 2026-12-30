@@ -67,6 +67,107 @@ class ControllerBridgeTests(unittest.TestCase):
         self.assertFalse(w._shared or w._active_url)
         self.assertEqual(w._access_url(), "http://[::1]:41000/")
 
+    def test_failed_probe_displays_original_address_until_stopped_or_detached(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                w = self.window(on_recheck=Mock())
+                w._invoke = Mock()
+                url = "http://127.0.0.1:45003"
+                w.set_service_state(True)
+                w.set_workbench(active_url=url, shared=shared)
+                w.set_active_target("127.0.0.1", 40012, True)
+                w.set_service_state(False)
+                # Older controllers only supplied the flags after clearing A.
+                w.set_workbench(active_url="", uncertain=True, shared=False, can_stop_owned=not shared)
+                self.assertEqual(w._access_url(), url + "/")
+                self.assertEqual(w._card_address(), "127.0.0.1:45003")
+                self.assertEqual(w.get_target(), ("127.0.0.1", 40012, True))
+                self.assertFalse(w._active_url or w._service_running)
+                w._activate("service" if shared else "web")
+                w._invoke.assert_called_once_with("on_recheck")
+                w.set_service_state(False)
+                w.set_workbench(uncertain=False, active_url="")
+                self.assertEqual(w._card_address(), "127.0.0.1:40012")
+                self.assertFalse(w._pending_url)
+
+    def test_attempted_address_not_active_and_expires_on_failure(self):
+        w = self.window(on_recheck=Mock())
+        w.set_active_target("localhost", 40012, True)
+        w.set_service_state(False)
+        w.set_workbench(uncertain=True, pending_url="http://[::1]:45003")
+        w.set_workbench(busy=False)
+        self.assertEqual(w._access_url(), "http://[::1]:45003/")
+        self.assertEqual(w._card_address(), "[::1]:45003")
+        self.assertFalse(w._active_url or w._service_running)
+        with patch("piweb_launcher.ui.threading.Thread") as thread:
+            w._activate("service")
+            worker = thread.call_args.kwargs["target"]
+        self.post_failure(w)
+        w._drain_pending()
+        worker()
+        w._handlers.on_recheck.assert_not_called()
+        self.assertFalse(w._pending_url)
+        self.assertEqual(w._access_url(), "http://localhost:40012/")
+        w.set_service_state(True)
+        w.set_workbench(active_url="http://localhost:40012", pending_url="http://[::1]:45003")
+        self.assertEqual(w._card_address(), "localhost:40012")
+        self.assertFalse(w._pending_url)
+
+    def test_stale_url_cannot_survive_a_completed_stop_and_new_attempt(self):
+        w = self.window()
+        w.set_service_state(True)
+        w.set_workbench(active_url="http://localhost:45003")
+        w.set_service_state(False)
+        w.set_status("PiWeb 已停止")
+        w.set_active_target("localhost", 40012, True)
+        w.set_workbench(uncertain=True)
+        self.assertFalse(w._pending_url)
+        self.assertNotIn("45003", w._access_url())
+        w.set_workbench(pending_url="http://localhost:43100")
+        self.assertEqual(w._card_address(), "localhost:43100")
+        w.set_workbench(uncertain=False)
+        self.assertEqual(w._card_address(), "localhost:40012")
+
+    def test_corrected_port_restores_prior_status_on_debounce_even_if_unchanged(self):
+        for corrected in ("41001", "30141"):
+            with self.subTest(corrected=corrected), patch.object(ui, "_api"):
+                w = self.window(on_target_changed=Mock())
+                w.set_service_state(False)
+                w.set_status("PiWeb 已停止", "PiWeb 后台服务尚未启动")
+                w.set_active_target("localhost", 30141, True)
+                w._write_text(w._port_edit, "65536")
+                w._activate("service")
+                w._activate("service")
+                self.assertEqual((w._status, w._level), ("端口无效", "error"))
+                w._write_text(w._port_edit, corrected)
+                w._window_proc(ui.WM_TIMER, ui.TARGET_SAVE_TIMER_ID, 0)
+                self.assertEqual((w._status, w._detail, w._level),
+                                 ("PiWeb 已停止", "PiWeb 后台服务尚未启动", "info"))
+                if corrected == "41001":
+                    w._handlers.on_target_changed.assert_called_once_with("localhost", 41001, True)
+                else:
+                    w._handlers.on_target_changed.assert_not_called()
+
+    def test_correcting_input_does_not_hide_service_or_write_errors(self):
+        with patch.object(ui, "_api"):
+            w = self.window(on_target_changed=Mock())
+            w.set_service_state(False)
+            w.set_active_target("localhost", 30141, True)
+            w.set_status("服务异常", "真实故障", "error")
+            w._write_text(w._host_edit, "http://")
+            w._activate("service")
+            w._write_text(w._host_edit, "localhost")
+            self.assertTrue(w._flush_valid_target())
+            self.assertEqual((w._status, w._detail), ("服务异常", "真实故障"))
+            w._write_text(w._port_edit, "0")
+            w._activate("service")
+            w._write_text(w._port_edit, "41001")
+            w._handlers.on_target_changed.side_effect = OSError("写盘失败")
+            self.assertFalse(w._flush_valid_target())
+            w._handlers.on_target_changed.side_effect = None
+            self.assertTrue(w._flush_valid_target())
+            self.assertEqual((w._detail, w._level), ("写盘失败", "error"))
+
     def test_operation_latches_before_scheduling_async_callback(self):
         w = self.window(on_toggle_service=Mock())
         w.set_service_state(False)
