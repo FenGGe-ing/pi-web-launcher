@@ -473,6 +473,7 @@ class BackendManager:
         self.poll_interval = max(0.01, float(poll_interval))
         self.on_output = on_output
         self.on_event = on_event
+        self.browser_cancel_event: threading.Event | None = None
         self._popen = popen
         self._console_popen = console_popen
         self._monotonic = monotonic
@@ -865,7 +866,13 @@ class BackendManager:
 
     def open_web(self) -> bool:
         target = self.snapshot()
-        return target.ready and bool(webbrowser.open(target.url, new=2))
+        # Closing can begin while snapshot() is waiting for the HTTP reply.
+        if not target.ready or self._closed.is_set():
+            return False
+        cancel = self.browser_cancel_event
+        if cancel is not None and cancel.is_set():
+            return False
+        return bool(webbrowser.open(target.url, new=2))
 
     def open_backend_console(self) -> subprocess.Popen[Any]:
         """Open a real PowerShell console that follows the backend log.
