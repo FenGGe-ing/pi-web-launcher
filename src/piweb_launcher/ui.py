@@ -656,6 +656,7 @@ class ModernPiWebWindow:
         self._inflight: set[str] = set()
         self._last_dispatch: dict[str, tuple[bool | None, float]] = {}
         self._auto_update = bool(auto_update)
+        self._update_notice = False
         self._use_custom_target = bool(use_custom_target)
         self._target_host = host.strip()
         self._target_port = int(port)
@@ -1098,9 +1099,10 @@ class ModernPiWebWindow:
             self._draw_window_buttons(hdc)
 
             status_color = self._status_target_color()
+            service_hover = self._hover == "service" and not self._initial_error()
             card_border = (
                 COLOR_ACCENT_BORDER
-                if self._hover == "service" and not self._busy
+                if service_hover and not self._busy
                 else COLOR_CARD_BORDER
             )
             self._draw_round_rect(
@@ -1149,9 +1151,9 @@ class ModernPiWebWindow:
                 side_text = "处理中…"
             elif self._uncertain:
                 side_text = "点击停止服务" if self._can_stop_owned else "点击重新核对"
-            elif self._shared and self._hover == "service":
+            elif self._shared and service_hover:
                 side_text = "点击断开连接"
-            elif self._hover == "service":
+            elif service_hover:
                 side_text = "点击停止服务" if self._service_running else "点击启动服务"
             elif self._service_running:
                 side_text = self._status or "服务运行中"
@@ -1601,6 +1603,10 @@ class ModernPiWebWindow:
         if pressed is not None and pressed == self._hit_test(x, y):
             self._activate(pressed)
 
+    def _initial_error(self) -> bool:
+        # A settings read failure prevents bootstrap from publishing a state.
+        return not self._service_state_known and not self._busy and self._level == "error"
+
     def _activate(self, action: str) -> None:
         if action == "minimize":
             if self.hwnd:
@@ -1608,6 +1614,8 @@ class ModernPiWebWindow:
             return
         if action in {"close", "exit"}:
             self._begin_close()
+            return
+        if action in ("service", "web", "custom", "auto_update") and self._initial_error():
             return
         if action == "custom":
             self._stop_target_save_timer()
@@ -1633,22 +1641,22 @@ class ModernPiWebWindow:
                 self._invalidate()
             return
         if action == "auto_update":
-            previous = self._auto_update
-            self._auto_update = not previous
+            enabled = not self._auto_update
+            if not self._preview and self._handler("on_auto_update_changed") is None:
+                return
+            if not self._call_handler("on_auto_update_changed", enabled):
+                return
+            self._auto_update = enabled
             self._invalidate_hit("auto_update")
-            if not self._call_handler(
-                "on_auto_update_changed",
-                self._auto_update,
-            ):
-                self._auto_update = previous
-                self._invalidate_hit("auto_update")
+            if not self._busy and not self._preview:
+                # Apply after any service failure queued during the synchronous save.
+                self._post("auto_update_saved", enabled)
             return
         revision = self._applied_service_revision
         if action in ("service", "web") and (self._busy or revision != self._posted_service_revision):
             return
-        # When the card is needed to stop an unready owned process, the
-        # existing web action can recheck readiness before opening is safe.
-        if self._uncertain and action == ("web" if self._can_stop_owned else "service"):
+        # Only the card requests a check without opening the browser.
+        if self._uncertain and action == "service" and not self._can_stop_owned:
             if self._handler("on_recheck") is not None:
                 self._invoke("on_recheck")
             return
@@ -1900,6 +1908,7 @@ class ModernPiWebWindow:
             if action != "workbench" and not self._uncertain:
                 self._pending_url = ""
             if action in ("status", "validation"):
+                self._update_notice = False
                 # Only a local input error can be dismissed by a valid edit.
                 # New controller statuses, including save failures, supersede it.
                 if action == "status":
@@ -1907,7 +1916,18 @@ class ModernPiWebWindow:
                 elif self._before_validation is None:
                     self._before_validation = self._status, self._detail, self._level
                 self._status, self._detail, self._level = values
-            elif action == "detail" and self._service_running and self._level not in ("warning", "error"):
+            elif action == "auto_update_saved":
+                if (
+                    self._service_running and not self._uncertain
+                    and not self._controller_busy and self._level != "error"
+                ):
+                    self._status = "自动更新已开启" if values[0] else "自动更新已关闭"
+                    self._detail = "将在下次启动时生效"
+                    self._level = "success" if values[0] else "warning"
+                    self._update_notice = True
+            elif action == "detail" and self._service_running and (
+                self._update_notice or self._level not in ("warning", "error")
+            ):
                 self._detail = values[0]
             elif action == "service":
                 self._service_running = bool(values[0])
@@ -1931,6 +1951,9 @@ class ModernPiWebWindow:
                 self._controller_busy = bool(delta.get("busy", self._controller_busy))
                 self._active_url = delta.get("active_url", self._active_url)
                 self._shared = bool(delta.get("shared", self._shared))
+                if delta.get("uncertain") and not self._uncertain:
+                    # A failed probe opened nothing. Allow an immediate explicit retry.
+                    self._last_dispatch.pop("on_open_web", None)
                 self._uncertain = bool(delta.get("uncertain", self._uncertain))
                 self._pending_url = delta.get("pending_url", self._pending_url) if self._uncertain else ""
                 self._can_stop_owned = (self._uncertain and not self._shared and
