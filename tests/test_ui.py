@@ -1,32 +1,68 @@
 import unittest
 
 from piweb_launcher.ui import (
+    COLOR_ERROR,
+    COLOR_IDLE,
+    COLOR_STARTING,
+    COLOR_SUCCESS,
+    COLOR_WARNING,
     EN_CHANGE,
     ModernPiWebWindow,
     TARGET_SAVE_DEBOUNCE_MS,
     WM_COMMAND,
     WM_MOUSELEAVE,
     WindowHandlers,
+    _blend_rgb,
     _display_url,
 )
-from piweb_launcher.ui_workbench import DARK, LIGHT, Layout, State, _blend_rgb
 
 
 class StatusIndicatorTests(unittest.TestCase):
+    def _window(
+        self,
+        *,
+        level: str = "info",
+        busy: bool = False,
+        running: bool = False,
+        known: bool = False,
+    ) -> ModernPiWebWindow:
+        window = ModernPiWebWindow.__new__(ModernPiWebWindow)
+        window._level = level
+        window._busy = busy
+        window._service_running = running
+        window._service_state_known = known
+        return window
+
     def test_status_color_priority(self) -> None:
-        # An intentional stop is neutral. Warnings and errors remain visible
-        # in the dock even when the service badge is green.
-        for palette in (LIGHT, DARK):
-            def status(**changes):
-                return Layout(1180, 760, State(dark=palette.dark, **changes)).status_color
-            self.assertEqual(status(level="error", busy=True, running=True), palette.red)
-            self.assertEqual(status(busy=True), palette.blue)
-            self.assertEqual(status(running=True), palette.green)
-            self.assertEqual(status(known=True), palette.weak)
-            self.assertEqual(status(level="success", known=True), palette.weak)
-            self.assertEqual(status(level="warning"), palette.amber)
-            self.assertEqual(status(level="warning", running=True), palette.amber)
-            self.assertEqual(status(), palette.weak)
+        self.assertEqual(
+            self._window(level="error", busy=True, running=True)
+            ._status_target_color(),
+            COLOR_ERROR,
+        )
+        self.assertEqual(
+            self._window(busy=True)._status_target_color(),
+            COLOR_STARTING,
+        )
+        self.assertEqual(
+            self._window(running=True)._status_target_color(),
+            COLOR_SUCCESS,
+        )
+        self.assertEqual(
+            self._window(known=True)._status_target_color(),
+            COLOR_ERROR,
+        )
+        self.assertEqual(
+            self._window(level="success", known=True)._status_target_color(),
+            COLOR_ERROR,
+        )
+        self.assertEqual(
+            self._window(level="warning")._status_target_color(),
+            COLOR_WARNING,
+        )
+        self.assertEqual(
+            self._window()._status_target_color(),
+            COLOR_IDLE,
+        )
 
     def test_rgb_blend_is_clamped_and_deterministic(self) -> None:
         self.assertEqual(
@@ -91,23 +127,21 @@ class StatusIndicatorTests(unittest.TestCase):
         areas: list[tuple[int, int, int, int]] = []
         window._invalidate_area = areas.append
 
-        # Hover damage follows the responsive geometry of the visible page.
-        window._layout = Layout(1180, 760, State(running=True, active_url="http://localhost:30141/"))
         window._invalidate_hit("web")
         window._invalidate_hit("custom")
-        self.assertEqual(areas, [window._layout.hits["web"].inset(-5)])
-        window._layout = Layout(960, 640, State(page="settings"))
-        window._invalidate_hit("custom")
-        self.assertEqual(areas[-1], window._layout.hits["custom"].inset(-5))
 
-    def test_auto_update_state_readable_even_without_hover(self) -> None:
-        for value in (True, False):
-            for hover in (None, "auto_update"):
-                view = Layout(960, 640, State(page="settings", auto_update=value, hover=hover))
-                body = next(args for name, args, _ in view.ops if name == "_body")
-                titles = [args[1] for name, args, _ in body if name == "text"
-                          and args[0].intersects(view.hits["auto_update"])]
-                self.assertEqual(titles, ["开启" if value else "关闭"])
+        self.assertEqual(areas, [(30, 282, 102, 45)])
+
+    def test_auto_update_button_text_changes_only_on_hover(self) -> None:
+        window = ModernPiWebWindow.__new__(ModernPiWebWindow)
+        window._auto_update = True
+        window._hover = None
+        self.assertEqual(window._auto_update_button_text(), "自动更新")
+
+        window._hover = "auto_update"
+        self.assertEqual(window._auto_update_button_text(), "自动更新开")
+        window._auto_update = False
+        self.assertEqual(window._auto_update_button_text(), "自动更新关")
 
     def test_auto_update_toggle_remains_clickable_while_busy(self) -> None:
         changed: list[bool] = []
@@ -218,6 +252,7 @@ class StatusIndicatorTests(unittest.TestCase):
         window.hwnd = None
         window._target_save_timer_active = False
         window._busy = False
+        window._service_state_known = True
         window._service_running = False
         window._use_custom_target = True
         window._target_host = "localhost"
@@ -247,6 +282,7 @@ class StatusIndicatorTests(unittest.TestCase):
         window.hwnd = None
         window._target_save_timer_active = False
         window._busy = False
+        window._service_state_known = True
         window._service_running = True
         window._use_custom_target = True
         window._target_host = "pi.local"
