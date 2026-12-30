@@ -148,6 +148,7 @@ class StatusIndicatorTests(unittest.TestCase):
         window = ModernPiWebWindow.__new__(ModernPiWebWindow)
         window._auto_update = True
         window._busy = True
+        window._service_state_known = True
         window._handlers = WindowHandlers(
             on_auto_update_changed=changed.append,
         )
@@ -212,6 +213,7 @@ class StatusIndicatorTests(unittest.TestCase):
     def test_custom_toggle_saves_immediately_with_last_valid_target(self) -> None:
         changed: list[tuple[str, int, bool]] = []
         window = ModernPiWebWindow.__new__(ModernPiWebWindow)
+        window._service_state_known = True
         window.hwnd = None
         window._target_save_timer_active = False
         window._use_custom_target = False

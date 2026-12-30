@@ -84,7 +84,7 @@ class ControllerBridgeTests(unittest.TestCase):
                 self.assertEqual(w.get_target(), ("127.0.0.1", 40012, True))
                 self.assertFalse(w._active_url or w._service_running)
                 w._activate("service" if shared else "web")
-                w._invoke.assert_called_once_with("on_recheck")
+                w._invoke.assert_called_once_with("on_recheck" if shared else "on_open_web")
                 w.set_service_state(False)
                 w.set_workbench(uncertain=False, active_url="")
                 self.assertEqual(w._card_address(), "127.0.0.1:40012")
@@ -255,12 +255,78 @@ class ControllerBridgeTests(unittest.TestCase):
     def test_failed_settings_callbacks_roll_back_switches(self):
         w = self.window(on_auto_update_changed=Mock(side_effect=OSError()),
                         on_target_changed=Mock(side_effect=OSError()))
+        w.set_service_state(True)
         w.set_active_target("old.example", 31000, True)
         w._write_text(w._port_edit, "32000")
         w._activate("custom")
         w._activate("auto_update")
         self.assertTrue(w._use_custom_target and w._auto_update)
         self.assertEqual(w._target_port, 31000)
+        w._handlers.on_auto_update_changed.assert_called_once_with(False)
+        self.assertEqual(w._level, "error")
+
+    def test_saved_auto_update_uses_original_ready_status_until_next_event(self):
+        w = self.window(on_auto_update_changed=Mock())
+        w.set_service_state(True)
+        w.set_status("PiWeb 已就绪", "当前服务", "success")
+        for enabled, title, level in ((False, "自动更新已关闭", "warning"),
+                                      (True, "自动更新已开启", "success")):
+            w._activate("auto_update")
+            w._handlers.on_auto_update_changed.assert_called_with(enabled)
+            self.assertIs(w._auto_update, enabled)
+            self.assertEqual((w._status, w._detail, w._level), (title, "将在下次启动时生效", level))
+            w.append_backend_output("新一行")
+            self.assertEqual((w._status, w._detail), (title, "新一行"))
+        w.set_status("打开网页失败", "请手动访问", "warning")
+        w.append_backend_output("普通输出")
+        self.assertEqual((w._status, w._detail), ("打开网页失败", "请手动访问"))
+
+    def test_no_saved_notice_if_stopped_busy_unconfirmed_or_without_a_save(self):
+        for case in ("stopped", "busy", "uncertain", "preview", "absent"):
+            with self.subTest(case=case):
+                save = Mock()
+                w = self.window(on_auto_update_changed=None if case == "absent" else save)
+                w._preview = case == "preview"
+                w.set_service_state(case != "stopped")
+                w.set_workbench(busy=case == "busy", uncertain=case == "uncertain")
+                w.set_status("原状态", "原说明")
+                w._activate("auto_update")
+                self.assertEqual((w._status, w._detail), ("原状态", "原说明"))
+                if case in ("preview", "absent"):
+                    save.assert_not_called()
+                else:
+                    save.assert_called_once_with(False)
+                if case == "absent":
+                    self.assertTrue(w._auto_update)
+
+    def test_save_does_not_mask_service_errors_even_when_queued_during_write(self):
+        w = self.window(on_auto_update_changed=Mock())
+        w.set_service_state(True)
+        w.set_status("连接失败", "连接已断开", "error")
+        w._activate("auto_update")
+        self.assertEqual((w._status, w._detail), ("连接失败", "连接已断开"))
+        w.set_status("PiWeb 已就绪", "当前服务", "success")
+        w._handlers.on_auto_update_changed.side_effect = lambda _: self.post_failure(w)
+        w._activate("auto_update")
+        self.assertEqual((w._status, w._detail, w._level), ("后端异常退出", "进程已结束", "error"))
+        self.assertFalse(w._service_running)
+
+    def test_initial_error_blocks_invalid_actions_but_keeps_log_and_retry_available(self):
+        save = Mock()
+        w = self.window(on_auto_update_changed=save, on_target_changed=save)
+        w._invoke = Mock()
+        w.set_status("无法读取设置", "请修复文件或访问权限后重启", "error")
+        for action in ("web", "service", "custom", "auto_update"):
+            w._activate(action)
+        save.assert_not_called()
+        w._invoke.assert_not_called()
+        self.assertEqual((w._status, w._detail), ("无法读取设置", "请修复文件或访问权限后重启"))
+        w._activate("log")
+        w._invoke.assert_called_once_with("on_open_log")
+        w.set_service_state(False)
+        w.set_status("准备环境失败", "请重试", "error")
+        w._activate("service")
+        w._invoke.assert_called_with("on_toggle_service", "localhost", 30141, True)
 
     def test_preview_never_dispatches_business(self):
         callback = Mock()
@@ -394,14 +460,40 @@ class ControllerBridgeTests(unittest.TestCase):
         self.assertFalse(w._can_stop_owned)
         self.assert_no_mutation(w)
 
-    def test_owned_but_unready_can_recheck_without_opening_or_stopping(self):
-        w = self.pending_recheck()
-        w.set_workbench(can_stop_owned=True)
-        with patch("piweb_launcher.ui.threading.Thread") as thread:
+    def test_explicit_web_retry_after_failed_probe_is_immediate_and_opens_only_once(self):
+        url = "http://localhost:30141"
+        opened = []
+
+        def probe():
+            if not w._uncertain:
+                w.set_service_state(False)
+                w.set_workbench(active_url="", pending_url=url, uncertain=True, can_stop_owned=True)
+                w._activate("web")  # Still in flight.
+                return
+            opened.append(url)  # The controller owns the original target.
+            w.set_service_state(True)
+            w.set_workbench(active_url=url, uncertain=False)
+
+        w = self.window(on_toggle_service=Mock(), on_recheck=Mock(), on_open_web=probe)
+        w.set_service_state(True)
+        w.set_workbench(active_url=url)
+        w.set_active_target("localhost", 41001, True)
+        with (patch("piweb_launcher.ui.threading.Thread") as thread,
+              patch("piweb_launcher.ui.time.monotonic", return_value=10) as now):
             w._activate("web")
             thread.call_args.kwargs["target"]()
-        w._handlers.on_recheck.assert_called_once_with()
-        self.assert_no_mutation(w)
+            thread.assert_called_once()
+            self.assertFalse(opened)
+            now.return_value += .08
+            w._activate("web")
+            self.assertEqual(thread.call_count, 2)
+            thread.call_args.kwargs["target"]()
+            now.return_value += .08
+            w._activate("web")
+            self.assertEqual(thread.call_count, 2)
+        self.assertEqual(opened, [url])
+        w._handlers.on_recheck.assert_not_called()
+        w._handlers.on_toggle_service.assert_not_called()
 
     def test_exit_cancels_auto_open_before_slow_pending_save(self):
         cancelled, writing, ready = threading.Event(), threading.Event(), threading.Event()
