@@ -29,16 +29,12 @@ function Remove-PiWebPreviewScratch {
 # inherited PREFLIGHT_TEST, credentials or a user npm configuration change what runs.
 function Invoke-PiWebPreview {
     param(
-        [string]$Page, [string]$Theme, [string]$State, [bool]$AutoUpdateOff,
-        [int]$Width, [int]$Height, [int]$Dpi, [bool]$Maximized, [int]$Cycles,
+        [string]$State, [bool]$AutoUpdateOff, [int]$Dpi, [int]$Cycles,
         [bool]$Packaged, [string]$Executable, [string]$Python, [string]$SourceRoot,
         [int]$TimeoutSeconds, [string]$OutputPath, [string]$IconOutputPath
     )
     if (-not $SourceRoot) { $SourceRoot = Join-Path $PSScriptRoot '..' }
     $root = (Resolve-Path -LiteralPath $SourceRoot).Path
-    if (($Width -or $Height) -and (-not $Width -or -not $Height -or $Maximized)) {
-        throw 'Use both -Width and -Height, or -Maximized alone.'
-    }
     if ($Python -and ($Executable -or $Packaged)) {
         throw 'Use -Python for source or -Executable for packaged previews.'
     }
@@ -88,29 +84,13 @@ function Invoke-PiWebPreview {
             PIWEB_LAUNCHER_UI_PREVIEW = '1'
             PIWEB_LAUNCHER_UI_PREVIEW_SECONDS = [string]($TimeoutSeconds + 5)
             PIWEB_LAUNCHER_UI_PREVIEW_AUTO_UPDATE = $(if ($AutoUpdateOff) { '0' } else { '1' })
-            PIWEB_PREVIEW_PAGE = $Page.ToLowerInvariant()
-            PIWEB_PREVIEW_THEME = $Theme.ToLowerInvariant()
+            PIWEB_LAUNCHER_UI_PREVIEW_STATE = $State.ToLowerInvariant()
         }
         if (-not $package) { $child.PYTHONPATH = Join-Path $root 'src' }
         if ($Dpi) { $child.PIWEB_PREVIEW_DPI = [string]$Dpi }
-        $state = $State.ToLowerInvariant()
-        $child.PIWEB_LAUNCHER_UI_PREVIEW_STATE = switch ($state) {
-            'busy' { 'starting' }
-            { $_ -in 'ready', 'shared' } { 'success' }
-            default { $state }
-        }
-        # The controller owns the legacy custom target. Sending 'ready' too
-        # would cause the workbench to skip that scenario entirely.
-        if ($state -ne 'custom') {
-            $child.PIWEB_PREVIEW_STATE = switch ($state) {
-                'starting' { 'busy' }
-                'success' { 'ready' }
-                default { $state }
-            }
-        }
         $result = [PiWebProbe]::Run(
             $Executable, $arguments, $scratch, $child, $TimeoutSeconds,
-            $Width, $Height, $Dpi, $Maximized, $Cycles, $OutputPath, $IconOutputPath
+            $Dpi, $Cycles, $OutputPath, $IconOutputPath
         )
         if ($Cycles) {
             $result | Format-List

@@ -10,24 +10,18 @@ param(
     [string]$Executable,
     [string]$Python,
     [string]$SourceRoot,
-    [ValidateSet('service', 'updates', 'logs', 'settings')]
-    [string]$Page = 'service',
-    [ValidateSet('light', 'dark')]
-    [string]$Theme = 'light',
-    [ValidateSet('ready', 'stopped', 'error', 'busy', 'shared')]
-    [string]$State = 'ready',
-    [ValidateRange(320, 4096)][int]$Width,
-    [ValidateRange(240, 4096)][int]$Height,
-    [ValidateRange(96, 288)][int]$Dpi,
-    [switch]$Maximized,
+    [switch]$AutoUpdateOff,
+    [ValidateSet('success', 'starting', 'error', 'stopped', 'custom')]
+    [string]$State = 'success',
+    [ValidateSet(96, 120, 144)][int]$Dpi,
     [ValidateRange(3, 180)][int]$TimeoutSeconds = 45
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'preview_window.ps1')
 $options = @{
-    Page = $Page; Theme = $Theme; State = $State; Cycles = $Cycles
-    Width = $Width; Height = $Height; Dpi = $Dpi; Maximized = $Maximized
+    State = $State; AutoUpdateOff = $AutoUpdateOff; Cycles = $Cycles
+    Dpi = $Dpi
     Packaged = (-not $Python); Executable = $Executable; Python = $Python; SourceRoot = $SourceRoot
     TimeoutSeconds = $TimeoutSeconds
 }

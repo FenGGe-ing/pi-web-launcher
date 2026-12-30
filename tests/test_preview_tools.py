@@ -44,6 +44,7 @@ class PreviewTests(unittest.TestCase):
             TEST_PYTHON=sys.executable, TEST_TOOLS=str(ROOT / "tools"),
             HOME=str(self.root), USERPROFILE=str(self.root), TEMP=str(self.root), TMP=str(self.root),
             APPDATA=str(self.root), LOCALAPPDATA=str(self.root),
+            PIWEB_PREVIEW_PAGE="settings", PIWEB_PREVIEW_STATE="busy", PIWEB_PREVIEW_THEME="light",
             PIWEB_LAUNCHER_PREFLIGHT_TEST="1", TEST_PRIVATE="must not reach the preview",
         )
         result = subprocess.run(
@@ -58,9 +59,7 @@ class PreviewTests(unittest.TestCase):
 import os, sys
 from pathlib import Path
 assert os.environ['PIWEB_LAUNCHER_UI_PREVIEW'] == '1'
-assert os.environ['PIWEB_PREVIEW_PAGE'] == 'settings'
-assert os.environ['PIWEB_PREVIEW_THEME'] == 'dark'
-assert os.environ['PIWEB_PREVIEW_STATE'] == 'busy'
+assert not {{'PIWEB_PREVIEW_PAGE', 'PIWEB_PREVIEW_THEME', 'PIWEB_PREVIEW_STATE'}}.intersection(os.environ)
 assert os.environ['PIWEB_LAUNCHER_UI_PREVIEW_STATE'] == 'starting'
 assert os.environ['PIWEB_LAUNCHER_UI_PREVIEW_AUTO_UPDATE'] == '0'
 assert os.environ['PIWEB_PREVIEW_DPI'] == '96'
@@ -75,12 +74,13 @@ ModernPiWebWindow().run()
         result = self.run_tool(child, r"""
 $capture = Join-Path $env:TEST_TOOLS 'capture_ui_preview.ps1'
 $output = Join-Path $PSScriptRoot 'result.png'
-$log = & $capture @options -Verbose -Page settings -Theme dark -State busy -AutoUpdateOff -Dpi 96 -OutputPath $output -IconOutputPath icon.png 4>&1 | Out-String
+$log = & $capture @options -Verbose -State starting -AutoUpdateOff -Dpi 96 -OutputPath $output -IconOutputPath icon.png 4>&1 | Out-String
 if (!(Test-Path -LiteralPath 'icon.png')) { throw 'Missing icon' }
 if ($log -notmatch ('WindowPid\s*:\s*' + (Get-Content -LiteralPath 'pid') + '\b')) { throw $log }
-if ($log -notmatch 'Radius\s*:\s*(\d+)') { throw $log }
+if ($log -notmatch 'Diameter\s*:\s*19\b' -or $log -notmatch 'ForcedCleanup\s*:\s*False') { throw $log }
 $check = Join-Path $env:TEST_TOOLS 'check_ui_corners.ps1'
-$result = & $check -Path $output -Radius $Matches[1] -OutputPath corners.png
+$result = & $check -Path $output -Radius 9.5 -OutputPath corners.png
+if ($result.Width -ne 521 -or $result.Height -ne 335) { throw 'Wrong compact window dimensions' }
 if ($result.FractionalPixels -le 0 -or !(Test-Path -LiteralPath 'corners.png')) { throw 'No antialiasing' }
 try { & $check -Path $output -Radius 0 -OutputPath wrong.png; throw 'Accepted clipped corners' }
 catch { if ($_ -notmatch 'Unexpected alpha') { throw } }
@@ -108,8 +108,7 @@ with Path(__file__).with_name('held').open('w'):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exited before creating a window", result.stderr)
 
-    def test_legacy_custom_target_is_not_overridden_by_ready(self) -> None:
-        # The workbench takes precedence when the new scenario variable is set.
+    def test_custom_target_is_not_overridden_by_inherited_state(self) -> None:
         result = self.run_tool("""
 import os
 from pathlib import Path
@@ -122,12 +121,41 @@ Path(__file__).with_name('scenario').write_text(
         self.assertIn("exited before creating a window", result.stderr)
         self.assertEqual((self.root / "scenario").read_text(), "custom/")
 
-    def test_invalid_size_is_rejected_before_launch(self) -> None:
+    def test_native_size_cannot_be_overridden(self) -> None:
         result = self.run_tool("raise SystemExit(1)", r"""
 & (Join-Path $env:TEST_TOOLS 'smoke_ui_hover.ps1') @options -Width 960 -Maximized
 """)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Use both -Width and -Height", result.stderr)
+        self.assertIn("Width", result.stderr)
+
+    def test_hover_uses_preview_dpi_and_original_hit_areas(self) -> None:
+        result = self.run_tool(f"""
+import os, sys
+assert os.environ['PIWEB_LAUNCHER_UI_PREVIEW_STATE'] == 'success'
+assert os.environ['PIWEB_LAUNCHER_UI_PREVIEW_AUTO_UPDATE'] == '1'
+assert os.environ['PIWEB_PREVIEW_DPI'] == '144'
+sys.path.insert(0, {str(ROOT / "src")!r})
+from pathlib import Path
+from piweb_launcher.ui import ModernPiWebWindow
+
+hits = set()
+class Window(ModernPiWebWindow):
+    def _mouse_move(self, x, y):
+        hits.add(self._hit_test(x, y))
+        super()._mouse_move(x, y)
+
+Window().run()
+Path(__file__).with_name('hits').write_text(' '.join(filter(None, hits)))
+""", r"""
+$hover = Join-Path $env:TEST_TOOLS 'smoke_ui_hover.ps1'
+$log = & $hover @options -Cycles 3 -Dpi 144 | Out-String
+if ($log -notmatch 'Width\s*:\s*781\b' -or $log -notmatch 'Height\s*:\s*502\b') { throw $log }
+if ($log -notmatch 'Diameter\s*:\s*28\b' -or $log -notmatch 'MouseMessages\s*:\s*27\b') { throw $log }
+""")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(set((self.root / "hits").read_text().split()), {
+            "service", "custom", "web", "auto_update", "log", "exit", "minimize", "close",
+        })
 
     def test_scratch_cleanup_retries_locks_and_reports_permanent_errors(self) -> None:
         result = self.run_tool("", r"""

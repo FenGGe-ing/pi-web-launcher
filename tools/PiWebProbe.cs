@@ -15,9 +15,9 @@ using System.Threading;
 
 public sealed class PiWebProbe
 {
-    public int RootPid, WindowPid, Width, Height, MonitorDpi, LayoutDpi, Radius;
+    public int RootPid, WindowPid, Width, Height, MonitorDpi, LayoutDpi, Diameter;
+    public double Radius { get { return Diameter / 2.0; } }
     public bool ForcedCleanup;
-    bool preview;
     public int Cycles, MouseMessages, GdiObjectsBefore, GdiObjectsAfter;
     public int GdiObjectDelta { get { return GdiObjectsAfter - GdiObjectsBefore; } }
 
@@ -78,10 +78,8 @@ public sealed class PiWebProbe
     [DllImport("user32")] static extern IntPtr GetClassLongPtrW(IntPtr hwnd, int index);
     [DllImport("user32")] static extern int GetClassLongW(IntPtr hwnd, int index);
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr hwnd);
-    [DllImport("user32")] static extern bool IsZoomed(IntPtr hwnd);
     [DllImport("user32")] static extern int GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32", SetLastError=true)] static extern bool GetWindowRect(IntPtr hwnd, out Rect bounds);
-    [DllImport("user32", SetLastError=true)] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, int flags);
     [DllImport("user32", SetLastError=true)] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32", SetLastError=true)] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32", SetLastError=true)] static extern int GetGuiResources(IntPtr process, int kind);
@@ -183,9 +181,9 @@ public sealed class PiWebProbe
         return result;
     }
 
-    int Scale(int units) { return (int)Math.Round(units * LayoutDpi / 96.0); }
+    int Scale(int units) { return (int)Math.Round(units * 0.93 * LayoutDpi / 96.0); }
 
-    void Prepare(int width, int height, int dpi, bool maximize)
+    void Prepare(int dpi)
     {
         while (window == IntPtr.Zero) {
             if (!Alive()) throw new InvalidOperationException("Preview exited before creating a window.");
@@ -196,30 +194,25 @@ public sealed class PiWebProbe
         MonitorDpi = GetDpiForWindow(Target());
         Check(MonitorDpi > 0, "GetDpiForWindow");
         LayoutDpi = dpi == 0 ? MonitorDpi : dpi;
-        if (maximize) Send(0x112, 0xf030, 0);  // WM_SYSCOMMAND, SC_MAXIMIZE
-        if (width > 0)
-            Check(SetWindowPos(Target(), IntPtr.Zero, 0, 0, Scale(width), Scale(height),
-                0x0016), "SetWindowPos"); // NOMOVE | NOZORDER | NOACTIVATE
         Thread.Sleep(800); // settle queued preview data, layout and first paint
         Send(0, 0, 0);
         Rect rect;
         Check(GetWindowRect(Target(), out rect), "GetWindowRect");
         Width = rect.right - rect.left;
         Height = rect.bottom - rect.top;
-        if (Width < 100 || Height < 100 || (long)Width * Height > 36000000 ||
-            maximize != IsZoomed(Target()) ||
-            (width > 0 && (Width != Scale(width) || Height != Scale(height))))
-            throw new InvalidOperationException("Unexpected window size or maximize state: " + Width + "x" + Height);
+        // Verify the launcher's own dimensions. Never resize a test subject.
+        if (Width != Scale(560) || Height != Scale(360))
+            throw new InvalidOperationException("Expected " + Scale(560) + "x" + Scale(360) +
+                " at " + LayoutDpi + " DPI, got " + Width + "x" + Height);
     }
 
     void Hover()
     {
-        int w = (int)Math.Round(Width * 96.0 / LayoutDpi);
-        int h = (int)Math.Round(Height * 96.0 / LayoutDpi);
-        var points = w < 700 ? new int[,] {
-            {260,58},{260,116},{70,284},{176,284},{310,284},{425,284},{450,24},{482,24}
-        } : new int[,] {
-            {90,96},{90,144},{90,192},{90,240},{w-100,h-57},{w-230,h-57},{w-115,24},{w-23,24}
+        VerifyRegion(null);
+        // Centers of the original service, custom, web, update, log, exit,
+        // minimize and close hit rectangles, before UI and DPI scaling.
+        var points = new int[,] {
+            {280,124},{118,256},{81,304},{198,304},{332,304},{460,304},{484,26},{518,26}
         };
         GdiObjectsBefore = GetGuiResources(owner, 0);
         Check(GdiObjectsBefore > 0, "GetGuiResources(before)");
@@ -268,10 +261,10 @@ public sealed class PiWebProbe
                 }
             if (colors.Count < 16 || max - min < 96 || black * 5 > samples)
                 throw new InvalidOperationException("PrintWindow returned a blank or incomplete frame.");
-            MaskCorners(rgba);
+            VerifyRegion(rgba);
             if (!String.IsNullOrEmpty(icon)) {
                 IntPtr handle = Send(0x7f, 1, 0); // WM_GETICON, ICON_BIG
-                // The workbench registers its icon on the window class and
+                // The launcher can register its icon on the window class and
                 // therefore need not have a per-window WM_SETICON override.
                 if (handle == IntPtr.Zero)
                     handle = IntPtr.Size == 8 ? GetClassLongPtrW(Target(), -14)
@@ -285,41 +278,33 @@ public sealed class PiWebProbe
         }
     }
 
-    void MaskCorners(Bitmap image)
+    void VerifyRegion(Bitmap image)
     {
         IntPtr region = CreateRoundRectRgn(0, 0, 1, 1, 0, 0);
         Check(region != IntPtr.Zero, "CreateRoundRectRgn");
         try {
             int kind = GetWindowRgn(Target(), region);
-            if (IsZoomed(Target())) {
-                // No custom region, or a region that contains all four corners.
-                if (kind != 0 && !(PtInRegion(region, 0, 0) && PtInRegion(region, Width-1, 0) &&
-                    PtInRegion(region, 0, Height-1) && PtInRegion(region, Width-1, Height-1)))
-                    throw new InvalidOperationException("Maximized preview has clipped corners.");
-                return;
-            }
             if (kind != 3) // COMPLEXREGION
                 throw new InvalidOperationException("Missing rounded window region.");
-            // Match the full region, including the right/bottom convention.
-            // The compact 2.1 preview scaled a diameter of 20 by UI_SCALE=0.93
-            // and monitor DPI. It did not understand simulated layout DPI.
-            int legacyDiameter = (int)Math.Round(20 * 0.93 * MonitorDpi / 96);
-            foreach (int diameter in new int[] { 2 * Scale(24), legacyDiameter }) {
-                IntPtr shape = CreateRoundRectRgn(0, 0, Width + 1, Height + 1, diameter, diameter);
-                Check(shape != IntPtr.Zero, "CreateRoundRectRgn");
-                try { if (EqualRgn(shape, region)) { Radius = (diameter + 1) / 2; break; } }
-                finally { DeleteObject(shape); }
-            }
-            if (Radius == 0)
-                throw new InvalidOperationException("Window region did not match the requested workbench DPI.");
+            // The original compact window supplies a diameter, often odd. Verify
+            // the whole binary mask before calculating fractional edge coverage.
+            Diameter = Scale(20);
+            IntPtr shape = CreateRoundRectRgn(0, 0, Width + 1, Height + 1, Diameter, Diameter);
+            Check(shape != IntPtr.Zero, "CreateRoundRectRgn");
+            try {
+                if (!EqualRgn(shape, region))
+                    throw new InvalidOperationException("Unexpected launcher window region at " + LayoutDpi + " DPI.");
+            } finally { DeleteObject(shape); }
+            if (image == null) return;
             for (int y = 0; y < Radius; y++)
                 for (int x = 0; x < Radius; x++) {
                     int covered = 0;
                     // Integrate a circle over one pixel with an 8x8 subpixel grid.
                     for (int j = 1; j < 16; j += 2)
                         for (int i = 1; i < 16; i += 2) {
-                            int dx = (Radius-x)*16-i, dy = (Radius-y)*16-j;
-                            if (dx*dx + dy*dy <= Radius*Radius*256) covered++;
+                            int dx = Math.Max(0, Diameter*8 - x*16 - i);
+                            int dy = Math.Max(0, Diameter*8 - y*16 - j);
+                            if (dx*dx + dy*dy <= Diameter*Diameter*64) covered++;
                         }
                     int alpha = (covered * 255 + 32) / 64;
                     for (int corner = 0; corner < 4; corner++) {
@@ -340,34 +325,25 @@ public sealed class PiWebProbe
         } finally { DeleteObject(region); }
     }
 
-    void Probe(int width, int height, int dpi, bool maximize, string file, string icon)
+    void Probe(int dpi, string file, string icon)
     {
         try {
             Check(SetThreadDesktop(desktop), "SetThreadDesktop");
             Check(SetThreadDpiAwarenessContext((IntPtr)(-4)) != IntPtr.Zero, "Per-monitor DPI");
-            Prepare(width, height, dpi, maximize);
+            Prepare(dpi);
             if (Cycles > 0) Hover();
             else Capture(file, icon);
         } catch (Exception ex) { failure = ex; }
         finally {
-            if (OwnsWindow() && PostMessageW(window, 0x10, IntPtr.Zero, IntPtr.Zero)
-                && preview && LayoutDpi > 0 && Width >= Scale(700)) {
-                // A running/busy workbench opens an exit prompt focused on
-                // Cancel. Confirm in this synthetic preview only. Let the
-                // onefile parent remove its own extracted DLLs before exiting.
-                Thread.Sleep(150);
-                if (OwnsWindow()) PostMessageW(window, 0x100, (IntPtr)9, IntPtr.Zero);  // Tab
-                if (OwnsWindow()) PostMessageW(window, 0x100, (IntPtr)13, IntPtr.Zero); // Enter
-            }
+            if (OwnsWindow()) PostMessageW(window, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
             if (owner != IntPtr.Zero) CloseHandle(owner);
         }
     }
 
     public static PiWebProbe Run(string exe, string args, string cwd, IDictionary environment,
-        int seconds, int width, int height, int dpi, bool maximize, int cycles, string file, string icon)
+        int seconds, int dpi, int cycles, string file, string icon)
     {
         var probe = new PiWebProbe { Cycles = cycles };
-        probe.preview = (string)environment["PIWEB_LAUNCHER_UI_PREVIEW"] == "1";
         string name = "PiWebProbe_" + Guid.NewGuid().ToString("N");
         probe.desktop = CreateDesktopW(name, IntPtr.Zero, IntPtr.Zero, 0, 0x1ff, IntPtr.Zero);
         Check(probe.desktop != IntPtr.Zero, "CreateDesktop");
@@ -380,7 +356,7 @@ public sealed class PiWebProbe
             probe.Launch(exe, args, cwd, environment, name);
             // PrintWindow has no timeout and may synchronously enter the target.
             // Its caller lives on the private desktop, never on the input desktop.
-            var worker = new Thread(() => probe.Probe(width, height, dpi, maximize, file, icon));
+            var worker = new Thread(() => probe.Probe(dpi, file, icon));
             worker.IsBackground = true;
             worker.Start();
             if (!worker.Join(TimeSpan.FromSeconds(seconds))) {

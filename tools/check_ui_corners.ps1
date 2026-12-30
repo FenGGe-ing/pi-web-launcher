@@ -2,9 +2,9 @@
 .SYNOPSIS
 Check a native capture and composite its original corner pixels on light and dark backgrounds.
 .EXAMPLE
-.\tools\check_ui_corners.ps1 -Path .\artifacts\settings.png -Radius 30 -OutputPath .\artifacts\edges.png
+.\tools\check_ui_corners.ps1 -Path .\artifacts\custom.png -Radius 9.5 -OutputPath .\artifacts\edges.png
 .NOTES
-Use the physical Radius reported by capture_ui_preview.ps1 -Verbose (0 for maximized).
+Use the physical Radius reported by capture_ui_preview.ps1 -Verbose.
 The top row uses a light background, the bottom row a dark one. In each row
 the original patches are ordered top left, top right, bottom left, bottom right.
 Inspect the output for halos. The input image is never modified.
@@ -12,7 +12,7 @@ Inspect the output for halos. The input image is never modified.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Path,
-    [Parameter(Mandatory)][ValidateRange(0, 192)][int]$Radius,
+    [Parameter(Mandatory)][ValidateRange(0, 192)][double]$Radius,
     [Parameter(Mandatory)][string]$OutputPath
 )
 
@@ -24,7 +24,7 @@ if ($dest -eq $source -or [IO.Path]::GetExtension($dest) -ne '.png') {
     throw 'Choose a separate PNG for the corner comparison.'
 }
 $image = [Drawing.Bitmap]::FromFile($source)
-$size = [Math]::Max(48, $Radius + 8)
+$size = [Math]::Max(48, [int][Math]::Ceiling($Radius) + 8)
 $sheet = [Drawing.Bitmap]::new(4 * $size, 2 * $size)
 $canvas = [Drawing.Graphics]::FromImage($sheet)
 try {
@@ -55,8 +55,8 @@ try {
                 # Only pixels crossed by the arc may have fractional coverage.
                 $dx = $Radius - $x
                 $dy = $Radius - $y
-                $nearX = [Math]::Max(0, $dx - 1)
-                $nearY = [Math]::Max(0, $dy - 1)
+                $nearX = [Math]::Max(0.0, $dx - 1)
+                $nearY = [Math]::Max(0.0, $dy - 1)
                 if (($dx*$dx + $dy*$dy -le $Radius*$Radius -and $alpha -ne 255) -or
                     ($Radius -gt 0 -and $nearX*$nearX + $nearY*$nearY -ge $Radius*$Radius -and $alpha -ne 0)) {
                     throw "Unexpected alpha $alpha at ($px, $py) for radius $Radius."
