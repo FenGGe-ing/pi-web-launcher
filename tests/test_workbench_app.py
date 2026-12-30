@@ -229,6 +229,8 @@ class WorkbenchTests(unittest.TestCase):
             self.app._bootstrap_guarded()
         state.assert_called_once_with(False)
         self.assertIn("模拟环境不可用", self.model["error"])
+        self.assertIn("launcher.log", self.window.statuses[-1][1])
+        self.assertIn("模拟环境不可用", (self.root / "launcher.log").read_text(encoding="utf-8"))
         self.assertFalse(self.model["busy"])
         self.handlers.on_toggle_service("127.0.0.1", 41000, True)
         self.assertEqual(self.runtime_factory.call_count, 2)
@@ -288,6 +290,7 @@ class WorkbenchTests(unittest.TestCase):
         self.backend.started = False
         event(BackendEvent("failed", "PiWeb 后端已退出，代码 23"))
         self.assertIn("23", self.model["error"])
+        self.assertIn("后台命令行", self.window.statuses[-1][1])
         self.assertFalse(self.window.running)
         self.assertFalse(self.model["active_url"])
         self.handlers.on_toggle_service("localhost", 30141, True)
@@ -513,6 +516,7 @@ class WorkbenchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "未能确认"):
             self.app.run()
         self.assertIn("模拟无法回收", self.model["error"])
+        self.assertIn("launcher.log", self.window.statuses[-1][1])
         self.assertTrue(self.mutex.released.wait(2))
 
     def test_settings_round_trip_preserves_custom_target_and_theme(self):
@@ -591,15 +595,26 @@ class WorkbenchTests(unittest.TestCase):
 
 
 class PreviewTests(unittest.TestCase):
-    def test_legacy_preview_smoke_and_workbench_scenarios_do_not_bootstrap(self):
-        for mode, state in (("UI_PREVIEW", "starting"), ("UI_PREVIEW", "stopped"),
-                            ("UI_PREVIEW", "error"), ("UI_PREVIEW", "custom"),
-                            ("UI_PREVIEW", "shared"), ("SMOKE_TEST", "")):
-            env = {f"PIWEB_LAUNCHER_{mode}": "1", "PIWEB_LAUNCHER_UI_PREVIEW_STATE": state}
-            if state == "shared":
-                env["PIWEB_PREVIEW_STATE"] = state
+    def test_launcher_preview_and_smoke_do_not_bootstrap(self):
+        for state, title, running in (
+            ("starting", "正在启动 PiWeb", None),
+            ("stopped", "PiWeb 已停止", False),
+            ("error", "PiWeb 后端启动失败", False),
+            ("custom", "PiWeb 已就绪", True),
+            ("success", "正在复用已有服务", True),
+            ("shared", "正在复用已有服务", True),  # Unknown states use the original default.
+            (None, None, None),  # Smoke test.
+        ):
+            env = {"PIWEB_LAUNCHER_SMOKE_TEST": "1"}
+            if state is not None:
+                env = {
+                    "PIWEB_LAUNCHER_UI_PREVIEW": "1",
+                    "PIWEB_LAUNCHER_UI_PREVIEW_STATE": state,
+                    "PIWEB_LAUNCHER_UI_PREVIEW_AUTO_UPDATE": "0",
+                    "PIWEB_PREVIEW_STATE": "shared",  # Stale workbench option must not win.
+                }
             with (
-                self.subTest(mode=mode, state=state),
+                self.subTest(state=state),
                 patch.dict(os.environ, env, clear=True),
                 patch.object(app, "ModernPiWebWindow") as window,
                 patch.object(app, "PiWebApplication") as controller,
@@ -610,7 +625,17 @@ class PreviewTests(unittest.TestCase):
                 self.assertEqual(app.main(), 0)
                 controller.assert_not_called()
                 fatal.assert_not_called()
-                if state == "shared":
+                if state is None:
                     window.return_value.set_status.assert_not_called()
-                elif state:
-                    window.return_value.set_status.assert_called_once()
+                    continue
+                self.assertFalse(window.call_args.kwargs["auto_update"])
+                preview = window.return_value
+                preview.set_status.assert_called_once()
+                self.assertEqual(preview.set_status.call_args.args[0], title)
+                if running is None:
+                    preview.set_busy.assert_called_once_with(True, "正在等待 PiWeb 服务端口")
+                    preview.set_service_state.assert_not_called()
+                else:
+                    preview.set_service_state.assert_called_once_with(running)
+                if state == "custom":
+                    preview.set_active_target.assert_called_once_with("127.0.0.1", 41000, True)

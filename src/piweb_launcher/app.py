@@ -305,7 +305,7 @@ class PiWebApplication:
                         self._service()
                     if not self._install_note:
                         self._update_result(f"检查中断 · {detail}")
-                self._status(f"{name}失败", f"{detail}。请查看运行日志后重试", "error")
+                self._status(f"{name}失败", f"{detail}。请查看 launcher.log 后重试", "error")
             if propagate:
                 raise
         finally:
@@ -371,7 +371,7 @@ class PiWebApplication:
                     self.backend.close()
                 except Exception as exc:
                     self._record_exception("退出", exc)
-                    self._shutdown_error = f"退出时未能确认服务已停止，请检查运行日志。{display_text(exc)}"
+                    self._shutdown_error = f"退出时未能确认服务已停止，请检查 launcher.log。{display_text(exc)}"
                     self._status("关闭失败", self._shutdown_error, "error")
                 else:
                     self._log("已断开，外部服务未停止" if self._shared else "启动器已关闭")
@@ -1186,7 +1186,7 @@ class PiWebApplication:
                 self._service()
                 reason = display_text(self.backend.last_error or "未能启动服务", 360)
                 if "重试" not in reason:
-                    reason = reason.rstrip("。") + "。请检查端口和运行日志后重试"
+                    reason = reason.rstrip("。") + "。请检查端口或查看后台命令行后重试"
                 self._status("PiWeb 后端启动失败", reason, "error")
                 return False
             self._service(actual_url, shared=shared)
@@ -1233,7 +1233,7 @@ class PiWebApplication:
                 if running and not shared and url == self._attempted_url:
                     process = getattr(self.backend, "process", None)
                     if self._owned_process is not None and process is not self._owned_process:
-                        raise RuntimeError("后端进程身份已改变，请核对运行日志")
+                        raise RuntimeError("后端进程身份已改变，请查看 launcher.log")
                     if process is not None and process.pid == actual.pid:
                         with self._operation_lock:
                             if generation == self._service_id and self._owned_process is None:
@@ -1424,7 +1424,7 @@ class PiWebApplication:
                 reason = display_text(f"{event.message} {event.detail or ''}", 360)
                 self._status(
                     "PiWeb 后端异常退出",
-                    f"{reason}。请查看运行日志后重新启动",
+                    f"{reason}。请查看后台命令行后重新启动",
                     "error",
                 )
             elif (
@@ -1521,13 +1521,7 @@ def main() -> int:
                 "PIWEB_LAUNCHER_UI_PREVIEW_STATE",
                 "success",
             ).strip().lower()
-            if os.environ.get("PIWEB_PREVIEW_STATE") in {
-                "ready", "stopped", "error", "busy", "shared",
-            } and hasattr(window, "set_workbench"):
-                # The workbench owns its synthetic preview. Do not overwrite
-                # this scenario with the legacy default success state.
-                pass
-            elif preview_state == "starting":
+            if preview_state == "starting":
                 window.set_status(
                     "正在启动 PiWeb",
                     "正在等待 PiWeb 服务端口",
