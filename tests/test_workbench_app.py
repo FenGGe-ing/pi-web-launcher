@@ -98,12 +98,12 @@ class WorkbenchTests(unittest.TestCase):
         self.runtime_factory = Mock(return_value=self.runtime)
         self.mutex = fixtures._Mutex()
 
-    def make_app(self):
+    def make_app(self, backend_factory=_Backend):
         self.app = app.PiWebApplication(
             data_root=self.root, environ={"APPDATA": str(self.root)},
             settings_store=self.settings, window_factory=_Workbench,
             runtime_factory=self.runtime_factory, package_factory=lambda *a, **kw: self.manager,
-            backend_factory=_Backend, mutex=self.mutex, registry_fast_wait=0.3,
+            backend_factory=backend_factory, mutex=self.mutex, registry_fast_wait=0.3,
             registry_timeout=0.5, shutdown_join=0.1,
         )
         self.addCleanup(self.app.shutdown)
@@ -210,6 +210,57 @@ class WorkbenchTests(unittest.TestCase):
                 self.runtime_factory.assert_not_called()
                 self.backend.start.assert_not_called()
 
+    def test_exit_during_duplicate_launcher_probe_suppresses_browser(self):
+        self.mutex.acquire = Mock(return_value=False)
+        self.make_app()
+
+        def ready_after_exit(*args, **kwargs):
+            self.handlers.on_exit()
+            return True
+
+        self.ready.side_effect = ready_after_exit
+        with patch.object(app.webbrowser, "open") as browser:
+            self.assertEqual(self.app.run(), 0)
+            self.ready.assert_called_once()
+            browser.assert_not_called()
+            self.runtime_factory.assert_not_called()
+
+    def test_exit_during_final_health_probe_suppresses_auto_and_manual_open(self):
+        self.settings.save(LauncherSettings(auto_update=False))
+        self.runtime.info.node_exe.touch()
+        self.manager.npm_prefix.mkdir()
+        self.manager.local[PIWEB_PACKAGE.name].entry_path.touch()
+        for manual in (False, True):
+            with (
+                self.subTest(manual=manual),
+                patch.object(backend, "_probe_piweb", return_value=True),
+                patch.object(app.webbrowser, "open", return_value=True) as browser,
+            ):
+                self.make_app(backend.BackendManager)
+                self.ready.side_effect = None
+                self.ready.return_value = True
+                if manual:
+                    self.app._bootstrap()
+                    browser.assert_called_once_with("http://localhost:30141", new=2)
+                    browser.reset_mock()
+                self.ready.reset_mock()
+
+                def finish_probe(*args, **kwargs):
+                    # The manual action checks once before open_web's snapshot.
+                    if self.ready.call_count == (2 if manual else 1):
+                        self.handlers.on_exit()
+                    return True
+
+                self.ready.side_effect = finish_probe
+                if manual:
+                    self.handlers.on_open_web()
+                else:
+                    self.app._bootstrap()
+                self.assertTrue(self.app._cancel.is_set())
+                self.assertTrue(self.backend.existing_service)  # Cleanup is still pending.
+                browser.assert_not_called()
+                self.assertEqual(self.model["operation"], "正在退出")
+
     def test_browser_and_console_failures_are_nonfatal(self):
         self.make_app()
         self.backend.open_web = Mock(return_value=False)
@@ -254,10 +305,19 @@ class WorkbenchTests(unittest.TestCase):
 
     def test_lost_start_reply_only_rechecks_original_target(self):
         self.make_app()
-        self.backend.start.side_effect = TimeoutError("未收到回执")
+
+        def lose_reply(*args, **kwargs):
+            self.handlers.on_target_changed("127.0.0.1", 41000, True)
+            raise TimeoutError("未收到回执")
+
+        self.backend.start.side_effect = lose_reply
         self.app._bootstrap_guarded()
         self.assertTrue(self.model["uncertain"])
+        self.assertEqual(self.model["pending_url"], "http://localhost:30141")
+        self.assertFalse(self.model["active_url"])
         self.assertIn("重新核对", self.model["error"])
+        self.handlers.on_open_web()
+        self.assertFalse(self.backend.opens)
         self.app._on_check_updates()
         self.assertEqual(self.manager.check_calls, 1)
         self.backend.started = True
@@ -268,6 +328,7 @@ class WorkbenchTests(unittest.TestCase):
         self.handlers.on_toggle_service("localhost", 41000, True)
         self.assertFalse(self.model["uncertain"])
         self.assertEqual(self.model["active_url"], "http://localhost:30141")
+        self.assertFalse(self.model["pending_url"])
         self.backend.start.assert_called_once()
         self.assertFalse(self.backend.opens)
 

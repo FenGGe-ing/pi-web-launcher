@@ -184,6 +184,10 @@ class PiWebApplication:
             on_output=self._on_backend_output,
             on_event=self._on_backend_event,
         )
+        # The UI cancels before flushing settings. Backend cleanup happens
+        # later, so an in-flight health check needs the earlier signal too.
+        if hasattr(self.backend, "browser_cancel_event"):
+            self.backend.browser_cancel_event = self._cancel
         handlers = WindowHandlers(
             on_toggle_service=self._on_toggle_service,
             on_auto_update_changed=self._on_auto_update_changed,
@@ -206,8 +210,8 @@ class PiWebApplication:
             auto_update=self.settings.auto_update,
         )
         self._workbench(
-            theme=self.settings.theme, active_url="", shared=False, uncertain=False,
-            can_stop_owned=False,
+            theme=self.settings.theme, active_url="", pending_url="",
+            shared=False, uncertain=False, can_stop_owned=False,
             busy=False, operation="", error="", update_summary="",
             node_version="", git_version="", pi_version="", web_version="",
         )
@@ -260,6 +264,7 @@ class PiWebApplication:
         self.window.set_service_state(bool(url))
         self._workbench(
             active_url=url, shared=shared, uncertain=uncertain,
+            pending_url=self._attempted_url if uncertain else "",
             can_stop_owned=uncertain and self._owns_current_process(),
         )
 
@@ -332,7 +337,7 @@ class PiWebApplication:
                     self.settings.active_host,
                     self.settings.active_port,
                 ):
-                    if not webbrowser.open(target_url, new=2):
+                    if not self._cancel.is_set() and not webbrowser.open(target_url, new=2):
                         self._status("打开网页失败", f"请手动访问 {target_url}", "warning")
                 else:
                     self._status("启动器已运行", "尚未确认服务就绪，请在原窗口查看状态", "warning")
@@ -1354,6 +1359,8 @@ class PiWebApplication:
             return False
         try:
             if not self.backend.open_web():
+                if self._cancel.is_set():
+                    return False
                 raise OSError("浏览器未响应")
             return True
         except Exception as exc:

@@ -231,6 +231,26 @@ class BackendManagerTests(unittest.TestCase):
             self.assertFalse(manager.open_web())
             browser.assert_not_called()
 
+    def test_close_after_ready_snapshot_prevents_browser_dispatch(self) -> None:
+        manager = BackendManager(self.log)
+        snapshot = manager.snapshot
+
+        def closing_snapshot():
+            target = snapshot()
+            self.assertTrue(target.ready)
+            manager.close()
+            return target
+
+        with (
+            mock.patch.object(backend, "_probe_piweb", return_value=True),
+            mock.patch.object(manager, "snapshot", side_effect=closing_snapshot),
+            mock.patch.object(backend.webbrowser, "open") as browser,
+            manager,
+        ):
+            self.assertTrue(manager.start(self.node, self.entry))
+            self.assertFalse(manager.open_web())
+            browser.assert_not_called()
+
     def test_probe_limits_identity_to_root_without_redirects_or_credentials(self) -> None:
         host, port = "127.0.0.1", self._serve()
         for status, headers, body, expected in (
