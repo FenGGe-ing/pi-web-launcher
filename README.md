@@ -1,156 +1,89 @@
 # PiWeb Launcher
 
-Start Pi Web on Windows x64 with a single `PiWeb.exe`. The native workbench
-manages the service and its dependencies. Pi Web opens unchanged in your browser.
+Start Pi Web on Windows x64 with a single `PiWeb.exe`. Version 2.2.1 keeps
+the compact 2.1.1 window and controls. The launcher draws a static frosted
+glass effect inside the window. Pi Web opens unchanged in your browser.
 
-**[Build 2.2.0 from source](#build-from-source)** ·
+**[Build 2.2.1 from source](#build-from-source)** ·
 [Download 2.1.1 from GitHub Releases](https://github.com/FenGGe-ing/pi-web-launcher/releases/tag/v2.1.1)
 
-![Light service page showing the current URL, component versions, recent activity and service controls](docs/screenshots/service-light.png)
+![PiWeb Launcher 2.2.1 running Pi Web on port 3403 with automatic updates on](docs/screenshots/running.png)
 
-The screenshots show Launcher 2.2.0 running Pi Web 0.26.1 on Windows.
-They follow a change of local port from 1355 to 1356. The default is 30141.
+These Windows screenshots show Pi Web 0.26.1 using temporary local ports.
+The default address is `localhost:30141`.
 
-This independent community launcher has no affiliation with or endorsement
-from the maintainers of Pi Web or Pi.
+The executable runs without a separate Python installation. Windows may show
+a SmartScreen warning for unsigned builds.
 
-## Start and stop Pi Web
+## Using the launcher
 
 Run `PiWeb.exe`. It prepares missing components, starts Pi Web and opens
 `http://localhost:30141/` by default. Downloads need internet access.
-The packaged launcher runs without a separate Python installation.
-Windows may show a SmartScreen warning for unsigned builds.
 
-On **服务** (Service, `Ctrl+1`), **打开网页** reopens the site and
-**复制地址** copies the current URL.
+The status indicator is green while running, amber while busy and red when
+stopped or reporting an error. Read the text beside it for details.
 
-- **Managed service** — Choose **停止服务** to stop it or **启动服务** to
-  restart it without opening another tab. Confirming exit stops the service.
-- **Existing service** — The launcher can reuse a verified Pi Web instance.
-  **断开连接** and exiting both leave the external service running.
-
-## Address and appearance
-
-In **设置** (Settings, `Ctrl+4`), enable **自定义地址**. Enter a hostname or
-IP address without a scheme, brackets or path, plus a port from 1 to 65535.
-Valid edits save after a 500 ms pause or on exit.
-
-The new address takes effect **next time you start the service**. Until then,
-**服务** shows the active URL. Turning off the switch restores
-`localhost:30141` and remembers your custom values.
-
-Use the title bar or **外观** to switch between **浅色** (light, the default)
-and **深色** (dark). Your choice persists across launches.
+- Click the **status panel** to stop or restart Pi Web. Manual restarts
+  do not open a tab. Choose **打开网页** to reopen the site.
+- Turn on **使用输入地址启动** to enter a host and a port from 1 to 65535.
+  Valid edits save after 500 ms or on exit and apply on the next start.
+  The URL at the top stays with the running service until you restart it.
+- **自动更新** toggles package updates. Green means on and red means off.
+  The change takes effect the next time you launch `PiWeb.exe`.
+- **后台命令行** shows the backend log in a separate console.
+- **退出** closes the launcher and stops a service it started. When reusing an
+  existing Pi Web service, clicking the panel or exiting only disconnects.
 
 <details>
-<summary>Settings in dark mode · Address and appearance</summary>
+<summary>Default address and existing services</summary>
 
-![Dark settings page with port 1356 saved for the next start while the service still uses port 1355](docs/screenshots/settings-dark.png)
+With Pi Web stopped, turning off **使用输入地址启动** selects `localhost:30141` and
+keeps the previous custom address in the disabled fields.
+
+![Stopped launcher with the default address selected and the saved custom port visible](docs/screenshots/stopped.png)
+
+When Pi Web is already running at the selected address, the launcher can
+reuse it. Click the panel to disconnect. The other process keeps running.
+
+![Connected to an existing Pi Web service with automatic updates off](docs/screenshots/shared.png)
 
 </details>
 
-## Environment and updates
+## Installation and updates
 
-**环境与更新** (Environment and updates, `Ctrl+2`) shows Node.js, Git, Pi and
-Pi Web versions and the last check result. Updates cover only two npm packages,
+The launcher reuses compatible Node.js and Git installations. When needed,
+it downloads missing tools from official sources first, then trusted mirrors.
+Managed Node.js goes in `%LOCALAPPDATA%\Programs\NodeJS`. Reopen terminals
+after the launcher updates your user `PATH`.
+
+Automatic updates are on by default and cover the npm packages
 `@earendil-works/pi-coding-agent` and `@agegr/pi-web`. The EXE stays unchanged.
+Version checks use a six-hour cache. With a complete local installation,
+startup waits up to 800 ms for a check and saves slower results for the
+next launch. A verified local copy can be used if an update fails.
 
-**Automatic updates** (**启动时自动更新**) are on by default. Registry results
-are cached for six hours. With a complete local installation, startup waits
-up to 800 ms for a version check. Slower results are saved for the next launch.
-
-Turning off automatic updates skips routine online checks. Missing or damaged
-components may still need a download. If a check or update fails, the launcher
-uses a verified local copy when available.
-
-**Manual updates** require a stopped service. For a shared instance, disconnect
-and stop it where it was started. Choose **检查并更新** and confirm to check
-online and install available updates. The service stays stopped and your
-automatic update preference stays unchanged.
-
-<details>
-<summary>Environment in light mode · Versions and update controls</summary>
-
-![Light environment page with all four component versions and manual updates disabled while Pi Web runs](docs/screenshots/updates-light.png)
-
-</details>
-
-## Logs and recovery
-
-In **运行日志** (Logs, `Ctrl+3`), select **启动器** (launcher) or **后端** (backend).
-
-- **暂停跟随** pauses scrolling while messages arrive. **回到底部** resumes it.
-- **复制日志** copies the retained text of the selected tab.
-- **打开命令行** follows `backend.log` in PowerShell. Closing the viewer leaves
-  the service running.
-
-<details>
-<summary>Logs in dark mode · Read and copy output</summary>
-
-![Dark launcher log showing the service stopping, a component check and a restart on port 1356](docs/screenshots/logs-dark.png)
-
-</details>
-
-| Problem | Next step |
-| --- | --- |
-| Service state uncertain | Choose **重新核对** to check the original request without starting another process. |
-| Port occupied by another app | The launcher skips opening that site. Choose a free port in **设置**. |
-| Setup failed or backend exited | Check **状态详情** and **运行日志**. Fix the reported issue, then start again or reopen the launcher. |
-| Settings unreadable | Saving pauses to protect the file. Check `settings.json` and its permissions, then reopen the launcher. |
-
-## What gets installed
-
-The EXE is portable. Moving it leaves settings and installed tools in place.
-The launcher reuses compatible Node.js (22.19.0+ with npm and npx) and Git
-with Git Bash. For missing or incompatible tools it tries official downloads
-first, then trusted mirrors.
-
-| Location | Contents |
-| --- | --- |
-| `%LOCALAPPDATA%\PiWebLauncher` | Settings, cache, logs and any managed PortableGit installation |
-| `%LOCALAPPDATA%\Programs\NodeJS` | Node.js when installed by the launcher |
-| User-global npm prefix, usually `%APPDATA%\npm` | Pi and Pi Web packages |
-
-For managed Node.js, the launcher tries to add Node.js and the npm prefix
-to your user `PATH`. Reopen terminals to pick up changes. The launcher runs
-Pi Web directly with `node.exe`, without a shell wrapper.
+Settings, cache and logs are in `%LOCALAPPDATA%\PiWebLauncher`. If startup
+fails, check `launcher.log` and `backend.log` there. If the launcher cannot
+read `settings.json`, it pauses saving. Repair the file or its permissions
+and reopen the launcher.
 
 ## Build from source
 
 On Windows x64, use PowerShell and Python 3.12 with the `py` launcher.
-Run this in the repository root to keep earlier builds intact.
+From the repository root, use a new output directory to preserve older builds.
 
 ```powershell
-.\build.ps1 -Clean -OutputRoot .\artifacts\release-2.2.0
+.\build.ps1 -Clean -OutputRoot .\artifacts\release-2.2.1
+.\run_tests.ps1 -Python .\artifacts\release-2.2.1\.venv-build\Scripts\python.exe
 ```
 
-Run `artifacts\release-2.2.0\dist\PiWeb.exe`. Omitting `-OutputRoot` writes
-to `dist\PiWeb.exe` and can replace a previous build there.
-
-The script creates or reuses a virtual environment and installs
-[`requirements-build.txt`](requirements-build.txt). To skip setup, pass
-`-Python` with a Python 3.12+ interpreter that already has these dependencies.
-Before signing, the build script runs the new EXE in a temporary profile
-to check TLS initialization and local package detection offline.
-
-## Development
-
-Run `.\run_tests.ps1` or specify an interpreter from an existing build.
-
-```powershell
-.\run_tests.ps1 -Python .\artifacts\release-2.2.0\.venv-build\Scripts\python.exe
-```
-
-The optional smoke test starts an installed Pi Web backend on a temporary
-loopback port, checks readiness and stops it.
-
-```powershell
-$env:PYTHONPATH = 'src'
-py -3.12 tools\smoke_backend.py
-```
+The result is `artifacts\release-2.2.1\dist\PiWeb.exe`. The build script
+installs [build dependencies](requirements-build.txt) in a virtual environment
+and checks the bundled executable offline. To reuse a Python 3.12+ interpreter
+with those dependencies, pass its path to `build.ps1 -Python`.
 
 ## License
 
-PiWeb Launcher is released under the [MIT License](LICENSE). Third-party
-packages installed or managed by the launcher remain subject to their own
-licenses.
+This independent community launcher uses the [MIT License](LICENSE).
+It has no affiliation with or endorsement from the maintainers of Pi or
+Pi Web. Third-party packages retain their own licenses.
