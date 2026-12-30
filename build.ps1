@@ -2,7 +2,7 @@
 .SYNOPSIS
 Build the portable PiWeb executable. By default use the project build and dist directories.
 .EXAMPLE
-.\build.ps1 -Python .\.venv-build\Scripts\python.exe -OutputRoot .\artifacts\release-2.2.0 -Clean
+.\build.ps1 -Python .\.venv-build\Scripts\python.exe -OutputRoot .\artifacts\release-2.2.1 -Clean
 .NOTES
 Use -Python with an existing interpreter that already has requirements-build.txt
 installed. This skips environment creation and installation. -OutputRoot places
